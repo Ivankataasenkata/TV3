@@ -1,0 +1,7 @@
+# credentials — never commit these
+.env
+private_key.pem
+*.pem
+
+__pycache__/
+*.pyc

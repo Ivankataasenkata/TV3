@@ -1,0 +1,135 @@
+//@version=5
+// HTF Range Boxes + Breakout Levels
+// Designed for the 15m chart: draws the high-low range of each higher-TF
+// candle as a rectangle projected onto the 15m bars, and trades the break
+// of the most recent completed TF2 rectangle with SL/TP lines + alerts.
+// No repainting: request.security with lookahead OFF, signals act only on
+// confirmed bars / completed HTF ranges.
+indicator("HTF Range Boxes + Breakout Levels", overlay = true,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ── Inputs: higher timeframes ────────────────────────────────────────────
+en2 = input.bool(true,  "Enable TF2", group = "Timeframes")
+tf2 = input.timeframe("60",  "TF2 timeframe", group = "Timeframes")
+en3 = input.bool(true,  "Enable TF3", group = "Timeframes")
+tf3 = input.timeframe("240", "TF3 timeframe", group = "Timeframes")
+en4 = input.bool(true,  "Enable TF4", group = "Timeframes")
+tf4 = input.timeframe("D",   "TF4 timeframe", group = "Timeframes")
+maxN = input.int(20, "Max boxes per TF", minval = 1, maxval = 160, group = "Timeframes")
+
+// ── Inputs: style ────────────────────────────────────────────────────────
+col2   = input.color(color.new(color.teal,   0), "TF2 box color", group = "Style")
+col3   = input.color(color.new(color.purple, 0), "TF3 box color", group = "Style")
+col4   = input.color(color.new(color.orange, 0), "TF4 box color", group = "Style")
+boxW   = input.int(1, "Box border width",  minval = 1, maxval = 4, group = "Style")
+fillT  = input.int(88, "Box fill transparency", minval = 0, maxval = 100, group = "Style")
+entCol = input.color(color.new(color.blue, 0), "Entry line color", group = "Style")
+slCol  = input.color(color.new(color.red,  0), "Stop Loss line color", group = "Style")
+tpCol  = input.color(color.new(color.green, 0), "Take Profit line color", group = "Style")
+lineW  = input.int(2, "Trade line width", minval = 1, maxval = 4, group = "Style")
+
+// ── Inputs: trade levels ─────────────────────────────────────────────────
+slPct = input.float(0.5, "Stop Loss %",   minval = 0.1, step = 0.1, group = "Trade")
+tpPct = input.float(2.0, "Take Profit %", minval = 0.1, step = 0.1, group = "Trade")
+
+// ── HTF data (lookahead OFF everywhere: no repainting) ───────────────────
+// `time` changing marks the start of a new HTF candle on the 15m chart;
+// high/low are the HTF candle's running range (final once it closes).
+[t2, h2, l2] = request.security(syminfo.tickerid, tf2, [time, high, low], lookahead = barmerge.lookahead_off)
+[t3, h3, l3] = request.security(syminfo.tickerid, tf3, [time, high, low], lookahead = barmerge.lookahead_off)
+[t4, h4, l4] = request.security(syminfo.tickerid, tf4, [time, high, low], lookahead = barmerge.lookahead_off)
+new2 = ta.change(t2) != 0
+new3 = ta.change(t3) != 0
+new4 = ta.change(t4) != 0
+
+// ── Box manager: one running box per TF, pruned history ─────────────────
+// Each call site gets its own `var` state (Pine instantiates per call).
+// Returns [hi, lo] of the HTF candle that JUST completed (na otherwise).
+f_boxes(_on, _newBar, _hi, _lo, _col, _bw, _fillT, _maxN) =>
+    var box cur = na
+    var boxes = array.new<box>()
+    float doneHi = na
+    float doneLo = na
+    if _on
+        if _newBar
+            if not na(cur)
+                // the box was last updated on the final 15m bar of the
+                // HTF candle, so its top/bottom hold the completed range
+                doneHi := box.get_top(cur)
+                doneLo := box.get_bottom(cur)
+                array.push(boxes, cur)
+                while array.size(boxes) > _maxN
+                    box.delete(array.shift(boxes))
+            cur := box.new(bar_index, _hi, bar_index, _lo,
+                 border_color = _col, border_width = _bw,
+                 bgcolor = color.new(_col, _fillT))
+        else if not na(cur)
+            // extend right and grow with the forming HTF candle
+            box.set_top(cur, _hi)
+            box.set_bottom(cur, _lo)
+            box.set_right(cur, bar_index)
+    [doneHi, doneLo]
+
+[d2hi, d2lo] = f_boxes(en2, new2, h2, l2, col2, boxW, fillT, maxN)
+[d3hi, d3lo] = f_boxes(en3, new3, h3, l3, col3, boxW, fillT, maxN)
+[d4hi, d4lo] = f_boxes(en4, new4, h4, l4, col4, boxW, fillT, maxN)
+
+// ── Breakout levels: the most recent COMPLETED TF2 rectangle ─────────────
+var float lvlHi = na
+var float lvlLo = na
+if not na(d2hi)
+    lvlHi := d2hi
+    lvlLo := d2lo
+
+longBreak  = en2 and not na(lvlHi) and ta.crossover(close, lvlHi)
+shortBreak = en2 and not na(lvlLo) and ta.crossunder(close, lvlLo)
+
+// ── Trade state: one active trade, lines replaced on a new breakout ──────
+var int   dir    = 0          // 1 = long, -1 = short, 0 = flat
+var float entryP = na
+var float slP    = na
+var float tpP    = na
+var line  entL   = na
+var line  slL    = na
+var line  tpL    = na
+var label entLb  = na
+var label slLb   = na
+var label tpLb   = na
+
+f_clear() =>
+    line.delete(entL), line.delete(slL), line.delete(tpL)
+    label.delete(entLb), label.delete(slLb), label.delete(tpLb)
+
+f_draw(_p, _col, _txt) =>
+    ln = line.new(bar_index, _p, bar_index + 1, _p, extend = extend.right,
+         color = _col, width = lineW)
+    lb = label.new(bar_index, _p, _txt + " " + str.tostring(_p, format.mintick),
+         style = label.style_label_left, color = color.new(_col, 80),
+         textcolor = _col, size = size.small)
+    [ln, lb]
+
+// act only on confirmed 15m bars (realtime stability; history is confirmed)
+if (longBreak or shortBreak) and barstate.isconfirmed
+    f_clear()
+    dir    := longBreak ? 1 : -1
+    entryP := close
+    slP    := longBreak ? entryP * (1 - slPct / 100) : entryP * (1 + slPct / 100)
+    tpP    := longBreak ? entryP * (1 + tpPct / 100) : entryP * (1 - tpPct / 100)
+    [a, b] = f_draw(entryP, entCol, longBreak ? "LONG" : "SHORT")
+    entL := a, entLb := b
+    [c_, d] = f_draw(slP, slCol, "SL")
+    slL := c_, slLb := d
+    [e, f] = f_draw(tpP, tpCol, "TP")
+    tpL := e, tpLb := f
+
+// TP / SL hits (checked after entry, on later bars)
+tpHit = dir == 1 ? high >= tpP : dir == -1 ? low <= tpP : false
+slHit = dir == 1 ? low <= slP : dir == -1 ? high >= slP : false
+if dir != 0 and barstate.isconfirmed and (tpHit or slHit)
+    dir := 0   // flat again; lines stay on the chart for review
+
+// ── Alerts (pick "Once per bar close" when creating the alert) ───────────
+alertcondition(longBreak,  "Long breakout",  "Price broke ABOVE the last TF2 range high")
+alertcondition(shortBreak, "Short breakout", "Price broke BELOW the last TF2 range low")
+alertcondition(dir != 0 and tpHit, "Take Profit hit", "Take Profit level reached")
+alertcondition(dir != 0 and slHit, "Stop Loss hit",   "Stop Loss level reached")
