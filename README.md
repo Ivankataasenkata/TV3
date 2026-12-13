@@ -32,15 +32,78 @@ Optionally, with Revolut X signed-API credentials (see `.env.example`),
 the order-book panel reads the Revolut X spot book instead and the
 Revolut X spot candle fallback is enabled. Keys are used **read-only**.
 
-## Run
+## How to run
+
+### Prerequisites
+
+- **Python 3.10 or newer** (developed and tested on 3.14) — check with
+  `python --version`
+- An **internet connection** — all market data is fetched live from
+  public exchange APIs; nothing is bundled
+- No API keys, no accounts, no configuration needed
+
+### 1. Get the code
+
+```bash
+git clone https://github.com/Ivankataasenkata/TV3.git
+cd TV3
+```
+
+(Or download the ZIP from GitHub and unpack it.)
+
+### 2. Install the dependencies
 
 ```bash
 pip install -r requirements.txt
+```
+
+Optionally do this inside a virtual environment first:
+
+```bash
+python -m venv .venv
+# Windows:
+.venv\Scripts\activate
+# macOS / Linux:
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Start the app
+
+```bash
 python tv3_app.py
 ```
 
-Then open http://127.0.0.1:5558 — a single-instance guard keeps one server
-per port.
+### 4. Open it
+
+Go to **http://127.0.0.1:5558** in your browser.
+
+The first load of an asset takes a few seconds (the server fetches full
+candle histories for all timeframes); after that, responses come from a
+cache and refresh automatically.
+
+### Optional: Revolut X API keys
+
+The app is fully functional without keys. If you have Revolut X
+signed-API credentials and want the order-book panel to read the
+Revolut X spot book (instead of the keyless Binance fallback):
+
+1. Copy `.env.example` to `.env` and put your API key in it.
+2. Place your `private_key.pem` next to the app.
+
+Both files are gitignored — they never get committed. The keys are used
+read-only; the app never places orders.
+
+### Troubleshooting
+
+- **"already running" / exits at startup** — a single-instance guard
+  allows one server per port; another copy is already running on 5558.
+  Close it, or change `PORT = 5558` near the top of `tv3_app.py`.
+- **Empty charts or errors in panels** — usually a network hiccup or an
+  exchange API rate limit; the panels retry on their own refresh cycle.
+- **`pip install` fails on `cryptography`** — upgrade pip first:
+  `python -m pip install --upgrade pip`. The package is only needed by
+  the optional Revolut X client.
 
 ## Layout
 
