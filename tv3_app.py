@@ -1076,6 +1076,43 @@ def _flip_why(side, pos, spread):
     return " + ".join(r)
 
 
+# LONG/SHORT POP-UP rule (user 2026-12-15, two screenshots of the ADX +
+# Impulse MACD strips): fire when this shape STARTS forming on a closed bar.
+#   LONG : ADX >= 20 and rising; DI+ >= 20 while DI- < 20; IMACD md above
+#          its signal, above zero (green impulse) and rising.
+#   SHORT: the mirror (DI- >= 20 while DI+ < 20; md below signal, below
+#          zero, falling).
+# "Starts" = true on the last closed bar and false on the POP_QUIET bars
+# before it -- measured on live data (10 assets, 15m..4h): without the quiet
+# window ~40% of fires were the same move flickering off and on again.
+POP_QUIET = 5
+
+
+def _pop_side(a, imd, j):
+    if j < 1:
+        return None
+    try:
+        x, x0 = a["adx"][j], a["adx"][j - 1]
+        p, m = a["di_plus"][j], a["di_minus"][j]
+        md, md0, sb = imd["md"][j], imd["md"][j - 1], imd["sb"][j]
+    except (IndexError, KeyError, TypeError):
+        return None
+    if None in (x, x0, p, m, md, md0, sb) or x < ADX_LEVEL or x <= x0:
+        return None
+    if p >= ADX_LEVEL and m < ADX_LEVEL and md > sb and md > 0 and md > md0:
+        return "long"
+    if m >= ADX_LEVEL and p < ADX_LEVEL and md < sb and md < 0 and md < md0:
+        return "short"
+    return None
+
+
+def _pop_onset(a, imd, i):
+    s = _pop_side(a, imd, i)
+    if s and all(_pop_side(a, imd, k) != s for k in range(i - POP_QUIET, i)):
+        return s
+    return None
+
+
 def _board_cell(candles, minutes=5):
     n = len(candles)
     if n < 60:
@@ -1107,7 +1144,7 @@ def _board_cell(candles, minutes=5):
             j -= 1
         start = j + 1
         since = i - start + 1
-    ch = ns = im = None
+    ch = ns = im = pop = None
     mp = nd = None
     try:
         # the channel on the same 300-bar window the cascade panels use
@@ -1127,6 +1164,8 @@ def _board_cell(candles, minutes=5):
         imd = _imacd_series(candles)
         if imd and imd["md"][i] is not None and imd["sb"][i] is not None:
             im = "bull" if imd["md"][i] > imd["sb"][i] else "bear"
+        if imd:
+            pop = _pop_onset(a, imd, i)
     except Exception:
         pass
     # red/green FRAME verdict (user spec 2026-12-12) on the UNROUNDED
@@ -1142,7 +1181,7 @@ def _board_cell(candles, minutes=5):
             frame = "g" if fg else "r"
     cell = {"adx": round(adx, 1), "dip": round(dip, 1), "dim": round(dim, 1),
             "slope": round(adx - prev, 1), "side": side, "ch": ch, "ns": ns, "im": im,
-            "frame": frame,
+            "frame": frame, "pop": pop,
             "t": candles[i]["t"], "close": candles[i]["c"], "sec": minutes * 60}
     # where the close sits inside the MP channel (0 = support edge, 1 =
     # resistance edge): a long at 0.9 is buying the resistance line
@@ -2438,8 +2477,8 @@ function prsiSvg(pr, c, g, y, fs, big) {
    last COMPLETED box's high (long) or low (short) -- entry line at that
    close, SL at -BOX_SL%, TP at +BOX_TP% (mirrored for short); the lines
    stop where a later closed bar hit TP or SL (SL checked first when one
-   bar spans both). Toast + beep once on a FRESH breakout (one of the
-   last 3 closed bars; history never toasts). DISPLAY ONLY. ── */
+   bar spans both). No toast / beep (removed 2026-12-15 by user).
+   DISPLAY ONLY. ── */
 const BOX_COL = '#6ea8b0', BOX_SL = 0.5, BOX_TP = 2.0, BOX_KEEP = 20;
 const HYB_HI_SEC = { '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400 };
 function htfGroups(c, hiSec) {
@@ -2549,15 +2588,7 @@ function htfBoxSvg(tf, c, g, y, fs, barW) {
     }
     const key = `${curTicker}|${tf}|${ev.dir > 0 ? 'L' : 'S'}`, tEv = c[ev.i].t;
     if (boxSeen[key] == null) boxSeen[key] = tEv;        // first draw of this asset+tf+side: record history silently
-    else if (tEv > boxSeen[key]) {
-      const fresh = ev.i >= c.length - 4;
-      boxSeen[key] = tEv;
-      if (fresh) {
-        toast(ev.dir > 0 ? 'long' : 'short', `${curTicker} ${HYB[tf].hi} BOX ${ev.dir > 0 ? 'LONG' : 'SHORT'} break`,
-              `entry ${fmtPrice(ev.entry)} · TP ${fmtPrice(ev.tp)} · SL ${fmtPrice(ev.sl)} (display only)`, curTicker);
-        beep();
-      }
-    }
+    else if (tEv > boxSeen[key]) boxSeen[key] = tEv;
   }
   if (pills.length) {
     // stack at the right edge, dodge collisions downward then clamp back
@@ -4404,7 +4435,7 @@ async function loadBoard() {
   clearTimeout(boardTimer);
   if (!boardBusy) {
     boardBusy = true;
-    try { const d = await getJson('/api/tv2board'); if (d && d.assets) { boardData = d; scanBoardBoxes(); } }
+    try { const d = await getJson('/api/tv2board'); if (d && d.assets) { boardData = d; scanBoardBoxes(); scanBoardPops(); } }
     catch (e) { boardData = boardData || { assets: [], tfs: [], error: e.message }; }
     boardBusy = false;
     ringUpdate();
@@ -4455,9 +4486,9 @@ function gateCards(side) {
   }));
   return cards.sort((p, q) => p.closeAt - q.closeAt);
 }
-// toast (+ beep when the bell is on) for a NEW gate with the 4H bias,
-// not late / weak / at the channel edge, in the NEXT column; each gate
-// (ticker|tf|gate bar) alerts once
+// ring pulse for a NEW gate with the 4H bias, not late / weak / at the
+// channel edge, in the NEXT column; each gate (ticker|tf|gate bar) fires
+// once. LONG/SHORT toasts + beep removed 2026-12-15 by user.
 let alerted = [];
 try { alerted = JSON.parse(localStorage.getItem('tv2Alerted') || '[]'); } catch (e) { alerted = []; }
 function boardAlerts() {
@@ -4471,15 +4502,12 @@ function boardAlerts() {
       const id = `${k.key}|${k.c.gate_t}`;
       if (alerted.includes(id)) return;
       alerted.push(id); fired = true;
-      toast(side, `${k.a.ticker} ${k.tf.toUpperCase()} · ${side.toUpperCase()} gate`,
-            `NEW${k.c.flip ? ' · exhausted ' + k.c.side.toUpperCase() : ''} · with the ${(k.a.bias && k.a.bias.from || '4h').toUpperCase()} · ADX ${k.c.adx.toFixed(0)} · closes in ${fmtLeft(k.left)}`, k.a.ticker);
       ringPulse(k.a.ticker);
     });
   });
   if (fired) {
     alerted = alerted.slice(-300);
     try { localStorage.setItem('tv2Alerted', JSON.stringify(alerted)); } catch (e) {}
-    if (boardBell) beep();
   }
 }
 /* ── RING view (2026-12-06, user's sketch + spec): every asset as a node
@@ -4541,9 +4569,8 @@ function frameRowHtml(t) {
 /* HTF-BOX breakout chips + toasts for ALL assets (2026-12-13): the board
    ships a fresh bx = {s,p,t} per 15m/30m/1h/4h when a closed lower-tf bar
    just crossed the last completed box's edge (same rule as the panels).
-   Chip in the assets column (own line under the frame chips) + one toast
-   per NEW event; the first board after a page load records history
-   silently. Display only. */
+   Chip in the assets column (own line under the frame chips); toasts +
+   beep removed 2026-12-15 by user. Display only. */
 const BX_L = '#4aa8ff', BX_S = '#e08be0';
 const bxSeen = {};
 let bxInit = false;
@@ -4558,26 +4585,13 @@ function boxRowHtml(t) {
 }
 function scanBoardBoxes() {
   if (!boardData || !boardData.assets) return;
-  const first = !bxInit;
   for (const a of boardData.assets) {
     if (!a.tfs) continue;
     for (const tf of FRAME_TFS) {
       const b = a.tfs[tf] && a.tfs[tf].bx;
       if (!b) continue;
       const key = `${a.ticker}|${tf}|${b.s}`;
-      if (bxSeen[key] == null) {
-        bxSeen[key] = b.t;
-        if (!first) {
-          toast(b.s === 'L' ? 'long' : 'short', `${a.ticker} ${tf.toUpperCase()} BOX ${b.s === 'L' ? 'LONG' : 'SHORT'} break`,
-                `entry ${fmtPrice(b.p)} (display only)`, a.ticker);
-          beep();
-        }
-      } else if (b.t > bxSeen[key]) {
-        bxSeen[key] = b.t;
-        toast(b.s === 'L' ? 'long' : 'short', `${a.ticker} ${tf.toUpperCase()} BOX ${b.s === 'L' ? 'LONG' : 'SHORT'} break`,
-              `entry ${fmtPrice(b.p)} (display only)`, a.ticker);
-        beep();
-      }
+      if (bxSeen[key] == null || b.t > bxSeen[key]) bxSeen[key] = b.t;
     }
   }
   bxInit = true;
@@ -4894,6 +4908,37 @@ function beep() {
     o.connect(g); g.connect(audioCtx.destination);
     o.start(); o.stop(audioCtx.currentTime + 0.18);
   } catch (e) {}
+}
+/* LONG/SHORT POP-UPS (user 2026-12-15, screenshot rule): the server ships
+   cell.pop = 'long'/'short' on the closed bar where ADX>=20 rising + one DI
+   >=20 with the other <20 + Impulse MACD beyond zero, beyond its signal and
+   moving away STARTS (quiet for the 5 bars before). One toast + beep per
+   ticker|tf|side|bar, remembered in localStorage tv3Pops so a reload never
+   repeats it; an event older than ~2 bars is not shown. Display only. */
+let popSeen = [];
+try { popSeen = JSON.parse(localStorage.getItem('tv3Pops') || '[]'); } catch (e) { popSeen = []; }
+function scanBoardPops() {
+  if (!boardData || !boardData.assets) return;
+  const now = Date.now() / 1000;
+  let fired = false;
+  for (const a of boardData.assets) {
+    if (!a.tfs) continue;
+    for (const tf of FRAME_TFS) {
+      const c = a.tfs[tf];
+      if (!c || !c.pop || !c.t || !c.sec) continue;
+      const id = `${a.ticker}|${tf}|${c.pop}|${c.t}`;
+      if (popSeen.includes(id)) continue;
+      popSeen.push(id);
+      if (now > c.t + 3 * c.sec) continue;                 // bar opened t, closed t+sec: allow ~2 bars of delay
+      fired = true;
+      const L = c.pop === 'long';
+      toast(c.pop, `${a.ticker} ${tf.toUpperCase()} · ${L ? 'LONG' : 'SHORT'} forming`,
+            `ADX ${c.adx.toFixed(0)} ↑ · ${L ? 'DI+' : 'DI-'} ${(L ? c.dip : c.dim).toFixed(0)} · ${L ? 'DI-' : 'DI+'} ${(L ? c.dim : c.dip).toFixed(0)} · IMACD ${L ? 'green' : 'red'} · close ${fmtPrice(c.close)} (display only)`, a.ticker);
+    }
+  }
+  popSeen = popSeen.slice(-400);
+  try { localStorage.setItem('tv3Pops', JSON.stringify(popSeen)); } catch (e) {}
+  if (fired) beep();
 }
 // start: the RING is the only view
 renderRing(); loadBoard();

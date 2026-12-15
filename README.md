@@ -14,8 +14,11 @@ only** — it never places, sizes or suggests orders.
   is shared between panels), Parabolic RSI [ChartPrime] diamonds.
 - **HTF range boxes** (Pine port, see `htf_range_boxes.pine` for the
   TradingView original): breakout entry/SL/TP lines, both long and short,
-  with toasts on fresh breakouts — on the panels and scanned across all
-  assets.
+  on the panels, plus breakout chips scanned across all assets.
+- **LONG / SHORT pop-ups** (15m / 30m / 1h / 4h, all assets): fire once
+  when this shape starts on a closed bar — ADX ≥ 20 and rising, one DI ≥ 20
+  with the other below 20, and Impulse MACD beyond zero, beyond its signal
+  and moving away from it (no same-side signal in the 5 bars before).
 - Order-book **bid/ask pressure** bar with a BUYING / SELLING / BALANCED
   verdict.
 - Economic-calendar line, drawing tools (trend/level/ray/rect/pen/text)
