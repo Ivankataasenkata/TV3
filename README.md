@@ -18,7 +18,13 @@ only** — it never places, sizes or suggests orders.
 - **LONG / SHORT pop-ups** (15m / 30m / 1h / 4h, all assets): fire once
   when this shape starts on a closed bar — ADX ≥ 20 and rising, one DI ≥ 20
   with the other below 20, and Impulse MACD beyond zero, beyond its signal
-  and moving away from it (no same-side signal in the 5 bars before).
+  and moving away from it (no same-side signal in the 5 bars before), with
+  the close above a green (long) / below a red (short) NSDT line.
+- **NSDT bar** under the header: one chip per asset, GREEN = close above
+  a green NSDT line and ADX ≥ 20, RED = close below a red NSDT line and
+  ADX ≥ 20, grey otherwise. 15M / 30M / 1H / 4H switch plus four dots per
+  chip for all of them; a pop-up fires when an asset turns green or red on
+  the selected timeframe. Click a chip to load its charts.
 - Order-book **bid/ask pressure** bar with a BUYING / SELLING / BALANCED
   verdict.
 - Economic-calendar line, drawing tools (trend/level/ray/rect/pen/text)

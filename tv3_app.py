@@ -1085,10 +1085,69 @@ def _flip_why(side, pos, spread):
 # "Starts" = true on the last closed bar and false on the POP_QUIET bars
 # before it -- measured on live data (10 assets, 15m..4h): without the quiet
 # window ~40% of fires were the same move flickering off and on again.
+# NSDT FILTER (user same day): LONG only with the close ABOVE a GREEN NSDT
+# line, SHORT only with the close BELOW a RED one. The line's gradient runs
+# yellow -> green (bull) / yellow -> red (bear); pure yellow (the first
+# step after a flip) counts as neither, so "green" = R < 255 with G = 255,
+# "red" = G < 255 with R = 255 -- what the eye calls green / red.
 POP_QUIET = 5
 
 
-def _pop_side(a, imd, j):
+def _nsdt_hue(col):
+    if not col:
+        return None
+    try:
+        r, g, _b = (int(v) for v in col[col.index("(") + 1:col.index(")")].split(",")[:3])
+    except (ValueError, AttributeError):
+        return None
+    if g >= 255 and r < 255:
+        return "green"
+    if r >= 255 and g < 255:
+        return "red"
+    return None
+
+
+def _nsdt_state(candles, nd, i):
+    """NSDT BAR (user 2026-12-15): on the last closed bar, 'G' = close above
+    a GREEN NSDT line, 'R' = close below a RED one, None otherwise (yellow
+    line, or price on the other side of it). Measured the same day on 10
+    assets: no timeframe's state predicts the next 4 bars (47-51% right)."""
+    try:
+        ma, hue, c = nd["ma"][i], _nsdt_hue(nd["color"][i]), candles[i]["c"]
+    except (IndexError, KeyError, TypeError):
+        return None
+    if ma is None:
+        return None
+    if hue == "green" and c > ma:
+        return "G"
+    if hue == "red" and c < ma:
+        return "R"
+    return None
+
+
+def _nsx_state(candles, nd, a, j):
+    """NSDT BAR v2 (user 2026-12-15, "two conditions to be green, two to
+    be red"): GREEN = close above a green NSDT line AND ADX >= 20; RED =
+    close below a red NSDT line AND ADX >= 20; else None."""
+    s = _nsdt_state(candles, nd, j)
+    try:
+        x = a["adx"][j]
+    except (IndexError, KeyError, TypeError):
+        return None
+    return s if (s and x is not None and x >= ADX_LEVEL) else None
+
+
+def _nsx_onset(candles, nd, a, i):
+    """the state just turned on: true now, not the same in the POP_QUIET
+    bars before (live data: ~30% of raw changes were the same state
+    flickering back after ADX dipped under 20 for a bar or two)"""
+    s = _nsx_state(candles, nd, a, i)
+    if s and all(_nsx_state(candles, nd, a, k) != s for k in range(i - POP_QUIET, i)):
+        return True
+    return False
+
+
+def _pop_side(a, imd, j, candles=None, nd=None):
     if j < 1:
         return None
     try:
@@ -1099,16 +1158,19 @@ def _pop_side(a, imd, j):
         return None
     if None in (x, x0, p, m, md, md0, sb) or x < ADX_LEVEL or x <= x0:
         return None
+    side = None
     if p >= ADX_LEVEL and m < ADX_LEVEL and md > sb and md > 0 and md > md0:
-        return "long"
-    if m >= ADX_LEVEL and p < ADX_LEVEL and md < sb and md < 0 and md < md0:
-        return "short"
-    return None
+        side = "long"
+    elif m >= ADX_LEVEL and p < ADX_LEVEL and md < sb and md < 0 and md < md0:
+        side = "short"
+    if side is None or candles is None:
+        return side
+    return side if _nsdt_state(candles, nd, j) == ("G" if side == "long" else "R") else None
 
 
-def _pop_onset(a, imd, i):
-    s = _pop_side(a, imd, i)
-    if s and all(_pop_side(a, imd, k) != s for k in range(i - POP_QUIET, i)):
+def _pop_onset(a, imd, i, candles=None, nd=None):
+    s = _pop_side(a, imd, i, candles, nd)
+    if s and all(_pop_side(a, imd, k, candles, nd) != s for k in range(i - POP_QUIET, i)):
         return s
     return None
 
@@ -1164,8 +1226,8 @@ def _board_cell(candles, minutes=5):
         imd = _imacd_series(candles)
         if imd and imd["md"][i] is not None and imd["sb"][i] is not None:
             im = "bull" if imd["md"][i] > imd["sb"][i] else "bear"
-        if imd:
-            pop = _pop_onset(a, imd, i)
+        if imd and nd:
+            pop = _pop_onset(a, imd, i, candles, nd)
     except Exception:
         pass
     # red/green FRAME verdict (user spec 2026-12-12) on the UNROUNDED
@@ -1181,7 +1243,9 @@ def _board_cell(candles, minutes=5):
             frame = "g" if fg else "r"
     cell = {"adx": round(adx, 1), "dip": round(dip, 1), "dim": round(dim, 1),
             "slope": round(adx - prev, 1), "side": side, "ch": ch, "ns": ns, "im": im,
-            "frame": frame, "pop": pop,
+            "frame": frame, "pop": pop, "nsa": _nsdt_state(candles, nd, i),
+            "nsx": _nsx_state(candles, nd, a, i) if nd else None,
+            "nsx_on": _nsx_onset(candles, nd, a, i) if nd else False,
             "t": candles[i]["t"], "close": candles[i]["c"], "sec": minutes * 60}
     # where the close sits inside the MP channel (0 = support edge, 1 =
     # resistance edge): a long at 0.9 is buying the resistance line
@@ -1575,6 +1639,28 @@ PAGE = r"""<!doctype html>
   #head .px { font-size: 14px; font-weight: 800; font-variant-numeric: tabular-nums; }
   #head .px small { font-size: 11px; font-weight: 700; margin-left: 5px; }
 
+  /* NSDT BAR (2026-12-15): every asset as a chip -- green = close above a
+     green NSDT line, red = below a red one, grey = neither; tf switch at
+     the left, four small dots per chip = 15M / 30M / 1H / 4H at once */
+  #nsbar { flex: none; display: flex; align-items: center; gap: 6px; padding: 4px 14px;
+           background: rgba(15,19,27,.45); border-bottom: 1px solid var(--border);
+           overflow-x: auto; white-space: nowrap; font-size: 11px; scrollbar-width: thin; }
+  #nsbar .lbl { font-size: 9px; font-weight: 800; letter-spacing: 1.1px; color: var(--dim); margin-right: 2px; }
+  #nsbar .tfb { display: inline-flex; gap: 2px; margin-right: 6px; }
+  #nsbar .tfb button { font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 5px; cursor: pointer;
+                       background: transparent; color: var(--muted); border: 1px solid var(--border-2); box-shadow: none; }
+  #nsbar .tfb button.on { color: var(--text); border-color: var(--accent); background: rgba(39,196,180,.12); }
+  #nsbar .cnt { font-weight: 800; margin-right: 6px; }
+  #nsbar .nsc { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px; cursor: pointer;
+                font-weight: 800; letter-spacing: .3px; border: 1px solid var(--border-2); color: var(--dim); }
+  #nsbar .nsc.G { color: #3ddc97; border-color: rgba(61,220,151,.7); background: rgba(61,220,151,.1); }
+  #nsbar .nsc.R { color: #f2544f; border-color: rgba(242,84,79,.7); background: rgba(242,84,79,.1); }
+  #nsbar .nsc.sel { box-shadow: 0 0 0 1px var(--text); }
+  #nsbar .nsc .dd { display: inline-flex; gap: 2px; }
+  #nsbar .nsc .dd i { width: 5px; height: 5px; border-radius: 50%; background: #2a3a40; }
+  #nsbar .nsc .dd i.G { background: #3ddc97; } #nsbar .nsc .dd i.R { background: #f2544f; }
+  #nsbar .nsc .dd i.cur { outline: 1px solid rgba(255,255,255,.55); }
+
   /* ── RING view (2026-12-06, user's sketch): news panel at the left, the
      assets on a ring in the centre, the selected asset's 1H / 30M / 15M /
      4H / 5M panels around it (clockwise from the top-left, 4H biggest) ── */
@@ -1959,6 +2045,7 @@ PAGE = r"""<!doctype html>
 <div id="shell">
 <div id="main">
   <div id="head"></div>
+  <div id="nsbar"></div>
   <div id="err" hidden></div>
   <div id="ring">
     <div id="news" class="open"></div>
@@ -2026,6 +2113,7 @@ async function selectAsset(t) {
   curTicker = t;
   cascadePayload = null; cascView = {}; cascYView = {}; drawSel = null; drawDraft = null; drawMove = null; drawHist = [];
   renderHead(); renderCascade();
+  try { renderNsBar(); } catch (e) {}          // may run before the NSDT bar's state is declared
   loadCascade();
 }
 
@@ -4435,7 +4523,7 @@ async function loadBoard() {
   clearTimeout(boardTimer);
   if (!boardBusy) {
     boardBusy = true;
-    try { const d = await getJson('/api/tv2board'); if (d && d.assets) { boardData = d; scanBoardBoxes(); scanBoardPops(); } }
+    try { const d = await getJson('/api/tv2board'); if (d && d.assets) { boardData = d; scanBoardBoxes(); scanBoardPops(); renderNsBar(); scanNsPops(); } }
     catch (e) { boardData = boardData || { assets: [], tfs: [], error: e.message }; }
     boardBusy = false;
     ringUpdate();
@@ -4940,7 +5028,72 @@ function scanBoardPops() {
   try { localStorage.setItem('tv3Pops', JSON.stringify(popSeen)); } catch (e) {}
   if (fired) beep();
 }
+/* NSDT BAR (user 2026-12-15): all assets, green = close above a GREEN NSDT
+   line, red = below a RED one (server cell.nsa 'G'/'R'/null, last closed
+   bar, unrounded). The user didn't know which tf -- measured: none predicts
+   the next 4 bars (47-51%), so it's a switch (tv3NsTf, default 1H) plus
+   four dots per chip showing 15M/30M/1H/4H together. Click = load asset. */
+const NS_TFS = ['15m', '30m', '1h', '4h'];
+let nsTf = '1h';
+try { const v = localStorage.getItem('tv3NsTf'); if (NS_TFS.includes(v)) nsTf = v; } catch (e) {}
+function renderNsBar() {
+  const el = document.getElementById('nsbar');
+  if (!el) return;
+  const tfBtns = `<span class="lbl">NSDT</span><span class="tfb">` +
+    NS_TFS.map(tf => `<button data-nstf="${tf}" class="${tf === nsTf ? 'on' : ''}">${tf.toUpperCase()}</button>`).join('') + `</span>`;
+  if (!boardData || !boardData.assets || !boardData.assets.length) { el.innerHTML = tfBtns + `<span class="lbl">board loading…</span>`; return; }
+  const st = (a, tf) => (a.tfs && a.tfs[tf] && a.tfs[tf].nsx) || null;
+  const rank = { G: 0, R: 1 };
+  const rows = boardData.assets.slice().sort((p, q) => (rank[st(p, nsTf)] ?? 2) - (rank[st(q, nsTf)] ?? 2) || p.ticker.localeCompare(q.ticker));
+  const nG = rows.filter(a => st(a, nsTf) === 'G').length, nR = rows.filter(a => st(a, nsTf) === 'R').length;
+  const word = (a, tf) => {
+    const c = a.tfs && a.tfs[tf], s = c && c.nsx;
+    if (!c) return 'no data';
+    const pos = c.nsa === 'G' ? 'above green line' : c.nsa === 'R' ? 'below red line' : 'not beyond a coloured line';
+    return (s === 'G' ? 'GREEN' : s === 'R' ? 'RED' : 'grey') + ` (${pos}, ADX ${c.adx})`;
+  };
+  el.innerHTML = tfBtns +
+    `<span class="cnt" style="color:#3ddc97">▲ ${nG}</span><span class="cnt" style="color:#f2544f">▼ ${nR}</span>` +
+    rows.map(a => {
+      const s = st(a, nsTf);
+      const tip = `${a.ticker} · ` + NS_TFS.map(tf => `${tf.toUpperCase()} ${word(a, tf)}`).join(' · ') + ' · green = above green NSDT + ADX≥20, red = below red NSDT + ADX≥20 (closed bars; display only) · click = load the charts';
+      const dots = NS_TFS.map(tf => `<i class="${st(a, tf) || ''}${tf === nsTf ? ' cur' : ''}"></i>`).join('');
+      return `<span class="nsc ${s || ''}${a.ticker === curTicker ? ' sel' : ''}" data-nst="${esc(a.ticker)}" title="${esc(tip)}">${esc(a.ticker)}<span class="dd">${dots}</span></span>`;
+    }).join('');
+}
+// pop-up when an asset turns GREEN / RED on the bar's SELECTED tf (server
+// cell.nsx_on = state just started, quiet 5 bars before); once per
+// ticker|tf|state|bar via localStorage tv3NsPops, older than ~2 bars silent
+let nsPopSeen = [];
+try { nsPopSeen = JSON.parse(localStorage.getItem('tv3NsPops') || '[]'); } catch (e) { nsPopSeen = []; }
+function scanNsPops() {
+  if (!boardData || !boardData.assets) return;
+  const now = Date.now() / 1000;
+  let fired = false;
+  for (const a of boardData.assets) {
+    const c = a.tfs && a.tfs[nsTf];
+    if (!c || !c.nsx_on || !c.nsx || !c.t || !c.sec) continue;
+    const id = `${a.ticker}|${nsTf}|${c.nsx}|${c.t}`;
+    if (nsPopSeen.includes(id)) continue;
+    nsPopSeen.push(id);
+    if (now > c.t + 3 * c.sec) continue;
+    fired = true;
+    const G = c.nsx === 'G';
+    toast(G ? 'long' : 'short', `${a.ticker} ${nsTf.toUpperCase()} · NSDT ${G ? 'GREEN' : 'RED'}`,
+          `close ${fmtPrice(c.close)} ${G ? 'above the green' : 'below the red'} NSDT line · ADX ${c.adx.toFixed(0)} ≥ 20 (display only)`, a.ticker);
+  }
+  nsPopSeen = nsPopSeen.slice(-400);
+  try { localStorage.setItem('tv3NsPops', JSON.stringify(nsPopSeen)); } catch (e) {}
+  if (fired) beep();
+}
+document.getElementById('nsbar').addEventListener('click', e => {
+  const b = e.target.closest('[data-nstf]');
+  if (b) { nsTf = b.dataset.nstf; try { localStorage.setItem('tv3NsTf', nsTf); } catch (err) {} renderNsBar(); return; }
+  const c = e.target.closest('[data-nst]');
+  if (c) { selectAsset(c.dataset.nst); renderNsBar(); }
+});
 // start: the RING is the only view
+renderNsBar();
 renderRing(); loadBoard();
 
 /* ── top-bar timer: driven entirely by the 5-minute cascade cycle
