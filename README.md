@@ -25,6 +25,16 @@ only** — it never places, sizes or suggests orders.
   ADX ≥ 20, grey otherwise. 15M / 30M / 1H / 4H switch plus four dots per
   chip for all of them; a pop-up fires when an asset turns green or red on
   the selected timeframe. Click a chip to load its charts.
+- **AUTO analyzer**: after every 15M close, all assets are checked for a
+  pullback-and-resume setup — SHORT when 4H and 1H are red (below a red
+  NSDT line, ADX ≥ 20), 30M is still below its red NSDT line, the 15M bars
+  bounced up to the NSDT line and the new 15M close turned red, with room
+  left in the 15M channel; LONG mirrors it. Stop = the bounce's extreme,
+  target = the far 15M channel edge, shown only when reward/risk ≥ 1.5.
+  Pop-ups carry an **AUTO** label (entry / SL / TP / R:R, plus a warning
+  when high-impact USD news is under an hour away); the status and a
+  countdown sit at the right end of the NSDT bar. Not backtested — display
+  only, it never places orders.
 - Order-book **bid/ask pressure** bar with a BUYING / SELLING / BALANCED
   verdict.
 - Economic-calendar line, drawing tools (trend/level/ray/rect/pen/text)

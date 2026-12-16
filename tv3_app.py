@@ -1257,6 +1257,24 @@ def _board_cell(candles, minutes=5):
                 cell["pos"] = round((candles[i]["c"] - chn["lower_end"]) / width, 3)
         except Exception:
             pass
+    # AUTO analyzer inputs (user 2026-12-17, page autoScan): the channel
+    # edges, the NSDT value, the pullback's extreme over the last 8 closed
+    # bars and whether that pullback reached the NSDT line (a short wants
+    # the bounce to have touched the red line from below, a long mirrors)
+    try:
+        if mp and nd and nd["ma"][i] is not None:
+            k0 = max(0, i - 7)
+            win = range(k0, i + 1)
+            cell["au"] = {
+                "up": mp["channel"]["upper_end"], "lo": mp["channel"]["lower_end"],
+                "ns": nd["ma"][i],
+                "hi8": max(candles[k]["h"] for k in win),
+                "lo8": min(candles[k]["l"] for k in win),
+                "tch_hi": any(nd["ma"][k] is not None and candles[k]["h"] >= nd["ma"][k] for k in range(k0, i)),
+                "tch_lo": any(nd["ma"][k] is not None and candles[k]["l"] <= nd["ma"][k] for k in range(k0, i)),
+            }
+    except Exception:
+        pass
     if side:
         c0 = candles[start]["c"]
         atr = _atr(candles, i)
@@ -1603,6 +1621,11 @@ PAGE = r"""<!doctype html>
            padding: 8px 12px; font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.6); min-width: 260px; cursor: pointer; animation: toastin .25s ease; }
   .toast.long { border-left-color: var(--up); } .toast.short { border-left-color: var(--down); }
   .toast b { font-weight: 800; } .toast small { color: var(--dim); display: block; margin-top: 2px; }
+  .toast .tl { display: inline-block; font-size: 9px; font-weight: 900; letter-spacing: 1.2px; padding: 1px 6px; margin-right: 7px;
+               border-radius: 4px; background: #ffd24a; color: #081317; vertical-align: 1px; }
+  .toast.labeled small { white-space: normal; line-height: 1.45; }
+  #nsbar .auto-st { margin-left: auto; padding-left: 12px; font-size: 10px; color: var(--dim); white-space: nowrap; }
+  #nsbar .auto-st b { color: #081317; background: #ffd24a; border-radius: 4px; padding: 0 5px; margin-right: 5px; font-size: 9px; letter-spacing: 1px; }
   @keyframes toastin { from { transform: translateX(20px); opacity: 0; } to { transform: none; opacity: 1; } }
 
   /* LANES (2026-12-01, v3 -- the user kept the idea, dropped the stacked
@@ -4523,7 +4546,7 @@ async function loadBoard() {
   clearTimeout(boardTimer);
   if (!boardBusy) {
     boardBusy = true;
-    try { const d = await getJson('/api/tv2board'); if (d && d.assets) { boardData = d; scanBoardBoxes(); scanBoardPops(); renderNsBar(); scanNsPops(); } }
+    try { const d = await getJson('/api/tv2board'); if (d && d.assets) { boardData = d; scanBoardBoxes(); scanBoardPops(); renderNsBar(); scanNsPops(); autoTick(); } }
     catch (e) { boardData = boardData || { assets: [], tfs: [], error: e.message }; }
     boardBusy = false;
     ringUpdate();
@@ -4976,16 +4999,16 @@ $('#news').addEventListener('click', ev => {
   renderNews(); renderRingSvg(); if (cascadePayload) ringTfs().forEach(cascSchedule);
 });
 
-function toast(side, title, body, ticker) {
+function toast(side, title, body, ticker, label) {
   const el = document.getElementById('toasts');
   if (!el) return;
   const t = document.createElement('div');
-  t.className = 'toast ' + side;
-  t.innerHTML = `<b>${esc(title)}</b><small>${esc(body)}</small>`;
+  t.className = 'toast ' + side + (label ? ' labeled' : '');
+  t.innerHTML = (label ? `<span class="tl">${esc(label)}</span>` : '') + `<b>${esc(title)}</b><small>${esc(body)}</small>`;
   t.title = 'show this asset';
   t.addEventListener('click', () => { selectAsset(ticker); t.remove(); });
   el.appendChild(t);
-  setTimeout(() => t.remove(), 25000);
+  setTimeout(() => t.remove(), label ? 180000 : 25000);    // AUTO cards stay 3 min (they come every 15)
 }
 let audioCtx = null;
 function beep() {
@@ -5059,7 +5082,8 @@ function renderNsBar() {
       const tip = `${a.ticker} · ` + NS_TFS.map(tf => `${tf.toUpperCase()} ${word(a, tf)}`).join(' · ') + ' · green = above green NSDT + ADX≥20, red = below red NSDT + ADX≥20 (closed bars; display only) · click = load the charts';
       const dots = NS_TFS.map(tf => `<i class="${st(a, tf) || ''}${tf === nsTf ? ' cur' : ''}"></i>`).join('');
       return `<span class="nsc ${s || ''}${a.ticker === curTicker ? ' sel' : ''}" data-nst="${esc(a.ticker)}" title="${esc(tip)}">${esc(a.ticker)}<span class="dd">${dots}</span></span>`;
-    }).join('');
+    }).join('') + `<span class="auto-st"></span>`;
+  try { renderAutoStatus(); } catch (e) {}            // may run before the AUTO state is declared
 }
 // pop-up when an asset turns GREEN / RED on the bar's SELECTED tf (server
 // cell.nsx_on = state just started, quiet 5 bars before); once per
@@ -5086,6 +5110,89 @@ function scanNsPops() {
   try { localStorage.setItem('tv3NsPops', JSON.stringify(nsPopSeen)); } catch (e) {}
   if (fired) beep();
 }
+/* AUTO ANALYZER (user 2026-12-17, "add the auto pop ups every 15
+   minutes"): once per 15M bar, as soon as the board holds the bar that
+   just closed, every asset is read the way the manual ADA / XRP / all-asset
+   reviews read the charts:
+     SHORT = 4H and 1H red (below a red NSDT line, ADX >= 20), 30M still
+             below its red NSDT line, the last 15M bars bounced UP to the
+             15M NSDT line (tch_hi) and THIS 15M close turned red (nsx_on),
+             with room left in the 15M channel (pos >= AUTO_ROOM);
+     LONG  = the mirror (green / above / tch_lo / pos <= 1 - AUTO_ROOM).
+   Stop = the bounce's extreme over the last 8 closed 15M bars, target =
+   the far 15M channel edge; fired only when reward / risk >= AUTO_MIN_RR.
+   A high-impact USD release within AUTO_NEWS_MIN adds a warning. Toast
+   labelled AUTO + beep, once per ticker|side|bar (localStorage
+   tv3AutoSeen). NOT backtested (the user declined downloading history);
+   display only, never places an order. */
+const AUTO_MIN_RR = 1.5, AUTO_ROOM = 0.3, AUTO_NEWS_MIN = 60;
+let autoSlot = null, autoLast = { at: null, n: 0, list: [] };
+let autoSeen = [];
+try { autoSeen = JSON.parse(localStorage.getItem('tv3AutoSeen') || '[]'); } catch (e) { autoSeen = []; }
+function autoEval(a) {
+  const T = a.tfs || {}, c15 = T['15m'], c30 = T['30m'], c1 = T['1h'], c4 = T['4h'];
+  if (!c15 || !c30 || !c1 || !c4 || !c15.au || c15.nsx_on !== true || c15.pos == null) return null;
+  const au = c15.au, px = c15.close;
+  let side = null, sl, tp;
+  if (c15.nsx === 'R' && c4.nsx === 'R' && c1.nsx === 'R' && c30.nsa === 'R' && au.tch_hi && c15.pos >= AUTO_ROOM) {
+    side = 'short'; sl = au.hi8; tp = au.lo;
+  } else if (c15.nsx === 'G' && c4.nsx === 'G' && c1.nsx === 'G' && c30.nsa === 'G' && au.tch_lo && c15.pos <= 1 - AUTO_ROOM) {
+    side = 'long'; sl = au.lo8; tp = au.up;
+  }
+  if (!side) return null;
+  const risk = side === 'short' ? sl - px : px - sl, reward = side === 'short' ? px - tp : tp - px;
+  if (!(risk > 0) || !(reward > 0)) return null;
+  const rr = reward / risk;
+  if (rr < AUTO_MIN_RR) return null;
+  return { side, entry: px, sl, tp, rr, t: c15.t, adx4: c4.adx, adx1: c1.adx, adx15: c15.adx, pos: c15.pos };
+}
+function autoNewsWarn() {
+  if (!calData || !calData.events) return '';
+  const now = Date.now();
+  const e = calData.events.find(x => x.impact === 'high' && x.ccy === 'USD' && !x.ended && x.ts > now && x.ts - now <= AUTO_NEWS_MIN * 60000);
+  return e ? ` · ⚠ USD ${e.title} in ${Math.round((e.ts - now) / 60000)} min` : '';
+}
+function autoTick() {
+  if (!boardData || !boardData.assets || !boardData.assets.length) return;
+  const now = Date.now() / 1000, slot = Math.floor(now / 900), want = (slot - 1) * 900;   // open time of the 15M bar that just closed
+  if (autoSlot === slot) return;
+  const cells = boardData.assets.map(a => a.tfs && a.tfs['15m']).filter(Boolean);
+  const fresh = cells.filter(c => c.t === want).length;
+  if (fresh < Math.ceil(cells.length / 2) && now % 900 < 300) return;   // board not caught up yet: retry on the next load
+  autoSlot = slot;
+  const found = [];
+  for (const a of boardData.assets) {
+    const r = autoEval(a);
+    if (r && r.t === want) found.push({ a, r });
+  }
+  const warn = autoNewsWarn();
+  let fired = false;
+  for (const { a, r } of found) {
+    const id = `${a.ticker}|${r.side}|${r.t}`;
+    if (autoSeen.includes(id)) continue;
+    autoSeen.push(id); fired = true;
+    const S = r.side === 'short';
+    toast(r.side, `${a.ticker} ${S ? 'SHORT' : 'LONG'} · 15M`,
+          `entry ${fmtPrice(r.entry)} · SL ${fmtPrice(r.sl)} · TP ${fmtPrice(r.tp)} · R:R ${r.rr.toFixed(1)} · ` +
+          `4H/1H ${S ? 'red' : 'green'} (ADX ${r.adx4.toFixed(0)}/${r.adx1.toFixed(0)}), 15M turned ${S ? 'red after a bounce to' : 'green after a dip to'} NSDT${warn} (display only)`,
+          a.ticker, 'AUTO');
+  }
+  autoSeen = autoSeen.slice(-400);
+  try { localStorage.setItem('tv3AutoSeen', JSON.stringify(autoSeen)); } catch (e) {}
+  if (fired) beep();
+  autoLast = { at: Date.now(), n: found.length, list: found.map(f => `${f.a.ticker} ${f.r.side.toUpperCase()}`) };
+  renderAutoStatus();
+}
+function renderAutoStatus() {
+  const el = document.querySelector('#nsbar .auto-st');
+  if (!el) return;
+  const next = (Math.floor(Date.now() / 900000) + 1) * 900000;
+  const left = Math.max(0, Math.round((next - Date.now()) / 1000)), z = v => String(v).padStart(2, '0');
+  const last = autoLast.at ? `last ${new Date(autoLast.at).toTimeString().slice(0, 5)}: ${autoLast.n ? autoLast.list.join(', ') : 'no setup'}` : 'waiting for the first 15M close';
+  el.innerHTML = `<b>AUTO</b>${esc(last)} · next ${z(Math.floor(left / 60))}:${z(left % 60)}`;
+  el.title = 'AUTO analyzer: every 15M close, all assets -- SHORT = 4H+1H red, 30M below red NSDT, 15M bounced to NSDT and closed red; LONG mirrors; stop = bounce extreme, target = far 15M channel edge, R:R >= ' + AUTO_MIN_RR + '. Not backtested; display only.';
+}
+setInterval(renderAutoStatus, 1000);
 document.getElementById('nsbar').addEventListener('click', e => {
   const b = e.target.closest('[data-nstf]');
   if (b) { nsTf = b.dataset.nstf; try { localStorage.setItem('tv3NsTf', nsTf); } catch (err) {} renderNsBar(); return; }
