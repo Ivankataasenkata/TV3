@@ -1806,6 +1806,38 @@ PAGE = r"""<!doctype html>
   #rg-grid.l3 .rg-board { flex: 1 1 auto; max-height: none; min-height: 0; }
   #rg-grid.l3 .rg-chips { flex-direction: column; flex-wrap: nowrap; overflow: visible; gap: 5px; }
   #rg-grid.l3 .rg-row { display: flex; gap: 7px; padding: 6px 8px; font-size: 12px; flex: none; } #rg-grid.l3 .rg-row .ch { margin-left: auto; font-size: 11.5px; }
+  /* ASSETS PANEL HIDE (2026-12-17, user: "ability to hide the right panel
+     with assets"): » in the panel folds it to a 46px strip that keeps the
+     layer buttons + « to open it again; key A toggles; localStorage tv3AssetsPanel */
+  .rg-hide { flex: none; width: 24px; display: flex; align-items: center; justify-content: center; border-radius: 7px; cursor: pointer; user-select: none;
+             border: 1px solid var(--border-2); color: var(--muted); font-size: 13px; font-weight: 800; }
+  .rg-hide:hover { color: var(--text); border-color: rgba(255,255,255,.35); }
+  #rg-grid.two.noassets { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 46px; }
+  #rg-grid.l1.noassets { grid-template-columns: minmax(0, .88fr) minmax(0, 1fr) 46px; }
+  #rg-grid.l3.noassets { grid-template-columns: minmax(0, 1fr) 46px; }
+  #rg-grid.noassets .rg-top { padding: 6px 4px; border-bottom: none; }
+  #rg-grid.noassets .rg-top > :not(.rg-layers), #rg-grid.noassets #rg-svgbox, #rg-grid.noassets .rg-board, #rg-grid.noassets #rg-tip { display: none !important; }
+  #rg-grid.noassets .rg-layers { flex-direction: column; }
+  #rg-grid.noassets .rg-layers .ly { padding: 7px 0; } #rg-grid.noassets .rg-layers .ly small { display: none; }
+  #rg-grid.noassets .rg-hide { order: -1; width: auto; height: 28px; margin-bottom: 4px; }
+  /* LAPTOP SCREENS (2026-12-17): 1280-1536 wide / 600-860 high viewports */
+  @media (max-width: 1600px) {
+    #news:not(.closed) { width: 210px; }
+    .nw-head { gap: 6px; padding-left: 8px; padding-right: 8px; } .nw-head b { letter-spacing: .6px; white-space: nowrap; } .nw-low { white-space: nowrap; }
+    #rg-grid { gap: 6px; padding: 6px; }
+    #rg-grid.two:not(.noassets) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 204px; }
+    #rg-grid.l3:not(.noassets) { grid-template-columns: minmax(0, 1fr) 204px; }
+    #head { gap: 7px; padding: 4px 10px; } #head .sym { padding-right: 9px; }
+    #head .casc-tools button { padding: 3px 7px; }
+    #nsbar { padding: 3px 10px; gap: 5px; }
+    .l1chb button { padding: 4px 6px; font-size: 10px; }
+  }
+  @media (max-height: 820px) {
+    #top { padding: 5px 14px; } #top h1 { font-size: 15px; }
+    #head { padding-top: 3px; padding-bottom: 3px; }
+    #nsbar { padding-top: 2px; padding-bottom: 2px; }
+    .nw-head { padding: 5px 10px; }
+  }
   .ladder-btns { flex: none; height: 26px; box-sizing: border-box; display: flex; align-items: center; gap: 4px 12px; padding: 0 10px; overflow: hidden; white-space: nowrap;
                  border-bottom: 1px solid var(--border); background: rgba(255,255,255,.015); font-size: 9px; font-weight: 800; letter-spacing: 1px; color: var(--dim); }
   .ladder-btns .grp { display: inline-flex; align-items: center; gap: 4px; flex: none; }
@@ -1940,7 +1972,8 @@ PAGE = r"""<!doctype html>
   .casc-cell.fresh svg { animation: cascfade .35s ease; }
   .casc-head { flex: none; display: flex; align-items: center; gap: 9px; padding: 6px 10px;
                border-bottom: 1px solid var(--border); background: rgba(255,255,255,.02);
-               font-size: 12.5px; white-space: nowrap; overflow: hidden; position: relative; }
+               font-size: 12.5px; white-space: nowrap; overflow: hidden; position: relative;
+               flex-wrap: wrap; row-gap: 5px; }   /* 2026-12-17: a narrow (laptop) panel wraps its buttons / reads to a 2nd row instead of cutting them; cascHeadExtra gives the pane less height */
   /* time left until this panel's candle closes + how far it has formed */
   .casc-head .cd { font-weight: 800; font-size: 12.5px; color: #5fe6d6; letter-spacing: .3px;
                    background: rgba(43,217,197,.1); border: 1px solid rgba(43,217,197,.4);
@@ -2809,7 +2842,10 @@ const cascAH = tf => cascStripsOff(tf) ? 0 : l3On() ? cascMinAH() : Math.max(cas
 const cascIH = tf => cascStripsOff(tf) ? 0 : l3On() ? cascMinAH() : Math.max(cascMinAH(), Math.min(150, Math.round(cascArea(tf) * (cascBig(tf) ? 0.10 : 0.14))));   // Impulse MACD strip
 const cascFH = tf => l3On() ? 0 : Math.max(cascMinFH(), Math.min(64, Math.round(cascArea(tf) * (cascBig(tf) ? 0.05 : 0.065))));  // FORMING strip
 const CASC_ROW_PAD = 8 + 4 + 2;   // .casc-row padding + card borders
-const cascPH = tf => Math.max(cascMinPH(), cascArea(tf) - cascAH(tf) - cascIH(tf) - CASC_HEAD_H - cascFH(tf) - CASC_ROW_PAD - ladderExtraH());
+// a header that wrapped to a 2nd row (laptop width, 2026-12-17): its extra
+// height, measured after each draw, comes off the price pane
+const cascHeadExtra = {}, CASC_HEAD_ROW = 34 - 8;
+const cascPH = tf => Math.max(cascMinPH(), cascArea(tf) - cascAH(tf) - cascIH(tf) - CASC_HEAD_H - (cascHeadExtra[tf] || 0) - cascFH(tf) - CASC_ROW_PAD - ladderExtraH());
 let cascadePayload = null, cascadeAt = null, cascadeTimer = null;
 
 // Refreshes are anchored to the WALL CLOCK, not to page load: the next
@@ -3418,7 +3454,7 @@ function cascHeadHtml(tf, b, w) {
   const left0 = Math.max(0, closeT - Date.now() / 1000);
   const srcChip = b.src ? `<span class="src" title="${tf.toUpperCase()} candles from ${b.src === 'binance' ? 'Binance spot (runs ~0.15% above the contract)' : 'Revolut X spot'} -- the contract has only a few days of history">${b.src === 'binance' ? 'BIN' : 'RX'}</span>` : '';
   const frm = frameFor(curTicker), frk = frm && frm[tf];       // red/green FRAME marker (2026-12-12)
-  return `<div class="casc-head${narrow ? ' narrow' : ''}"><span class="tf"${frk ? ` style="border:1.5px solid ${frameCol(frk)};border-radius:6px;padding:1px 7px;" title="${tf.toUpperCase()} ${frk === 'g' ? 'GREEN frame: ADX & DI+ \u2265 20, IMACD over its signal' : 'RED frame: ADX & DI\u2212 \u2265 20, IMACD under its signal'} (last closed bar)"` : ''}>${hybLabel(tf)}${l3On() && tf === '5m' ? ' · LADDER' : ''}</span>${srcChip}${ringFlipHtml(tf)}` +
+  return `<div class="casc-head${narrow ? ' narrow' : ''}"><span class="tf"${frk ? ` style="border:1.5px solid ${frameCol(frk)};border-radius:6px;padding:1px 7px;" title="${tf.toUpperCase()} ${frk === 'g' ? 'GREEN frame: ADX & DI+ \u2265 20, IMACD over its signal' : 'RED frame: ADX & DI\u2212 \u2265 20, IMACD under its signal'} (last closed bar)"` : ''}>${narrow && HYB[tf] ? `<span title="${hybLabel(tf)}">${HYB[tf].hi} · ${HYB[tf].lo}</span>` : hybLabel(tf)}${l3On() && tf === '5m' ? ' · LADDER' : ''}</span>${srcChip}${ringFlipHtml(tf)}` +
     (narrow ? '' : `<span class="px ${k.c >= k.o ? 'up' : 'down'}">${fmtPrice(k.c)}</span>`) +
     `<span class="cd" data-close="${closeT}" data-sec="${sec}" title="time left until this ${tf} candle closes">⏱ ${fmtLeft(left0)}</span>${chb}${pat}` +
     `<i class="prog" style="width:${(100 * Math.min(1, Math.max(0, 1 - left0 / sec))).toFixed(1)}%"></i>` +
@@ -3745,9 +3781,17 @@ function cascCellDraw(tf) {
     // head → buttons → NEWS lane → rungs → pane (+ strips) top to bottom; no FORMING strip
     const pane = cascPanelSvg(tf, b, w), g = cascGeo[tf];
     cell.innerHTML = cascHeadHtml(tf, b, w) + ladderBtnsHtml() + ladderNewsSvg(g, b.candles, w, LADDER_NEWS_H) + ladderRungsSvg(g, b.candles, w, ladderLaneH()) + pane + CASC_OVERLAY;
+    cascHeadFit(tf, cell);
     return;
   }
   cell.innerHTML = cascHeadHtml(tf, b, w) + cascFormSvg(tf, b, w) + cascPanelSvg(tf, b, w) + CASC_OVERLAY;
+  cascHeadFit(tf, cell);
+}
+function cascHeadFit(tf, cell) {
+  const hd = cell.querySelector('.casc-head');
+  if (!hd) return;
+  const ex = Math.max(0, hd.offsetHeight - CASC_HEAD_ROW - 2);
+  if (Math.abs(ex - (cascHeadExtra[tf] || 0)) > 1) { cascHeadExtra[tf] = ex; cascSchedule(tf); }   // converges: the header's width doesn't depend on the pane
 }
 const cascPending = {};
 function cascSchedule(tf) {
@@ -4633,6 +4677,9 @@ function boardAlerts() {
 const RING_SLOT_IDS = ['a', 'b', 'c', 'd'];              // left · right · bottom-left · bottom-right (d only for a 4-panel layer)
 let newsOpen = true, ringPulses = {}, nwNext = null;
 try { newsOpen = localStorage.getItem('tv2NewsPanel') !== '0'; } catch (e) {}
+let assetsOpen = true;
+try { assetsOpen = localStorage.getItem('tv3AssetsPanel') !== '0'; } catch (e) {}
+$('#rg-grid').classList.toggle('noassets', !assetsOpen);
 function renderRing() {
   renderNews(); renderRingSvg(); renderRingInfo(); renderRingBoard();
 }
@@ -4645,7 +4692,15 @@ document.addEventListener('keydown', ev => {
   const tag = (ev.target && ev.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
   if (ev.key === '1') setLayer('L1'); else if (ev.key === '2') setLayer('L2');
+  else if (ev.key === 'a' || ev.key === 'A') toggleAssets();
 });
+function toggleAssets() {
+  assetsOpen = !assetsOpen;
+  try { localStorage.setItem('tv3AssetsPanel', assetsOpen ? '1' : '0'); } catch (e) {}
+  $('#rg-grid').classList.toggle('noassets', !assetsOpen);
+  renderRingInfo(); renderRingSvg();
+  if (cascadePayload) ringTfs().forEach(cascSchedule);     // the charts take / give back the width
+}
 // the LEADERBOARD beside the ring: every asset by tier (G first), then 24h %,
 /* RED / GREEN FRAME markers (user spec, 2026-12-12): per asset and per
    15m / 30m / 1h / 4h, from the board's LAST CLOSED bar -- display only,
@@ -4737,6 +4792,7 @@ function ringCharts() {
   $('#rg-grid').classList.toggle('two', tfs.length === 2);
   $('#rg-grid').classList.toggle('l1', ringLayer === 'L1' && tfs.length > 2);   // the old 3-panel sketch CSS; dead while L1 = two hybrid panels
   $('#rg-grid').classList.toggle('l3', l3On());
+  $('#rg-grid').classList.toggle('noassets', !assetsOpen);
   RING_SLOT_IDS.forEach((id, i) => {
     const slot = document.querySelector(`#ring .rg-slot[data-slot="${id}"]`), tf = tfs[i];
     if (!slot) return;
@@ -4789,7 +4845,7 @@ function renderRingInfo() {
   if (!el) return;
   const a = assets.find(x => x.ticker === curTicker);
   const ly = l => `<span class="ly${ringLayer === l ? ' on' : ''}" data-ly="${l}" title="key ${l.slice(1)}${l === 'L3' ? ' · one 5M chart with aligned 15M · 30M · 1H · 4H rungs + the releases on its time axis' : ''}">${l}<small>${l === 'L3' ? 'LADDER' : RING_LAYERS[l].map(t => t.toUpperCase()).join(' · ')}</small></span>`;
-  el.innerHTML = `<div class="rg-layers">${ly('L1')}${ly('L2')}</div>` +
+  el.innerHTML = `<div class="rg-layers">${ly('L1')}${ly('L2')}<span class="rg-hide" title="${assetsOpen ? 'hide' : 'show'} the assets panel (key A)">${assetsOpen ? '»' : '«'}</span></div>` +
     (a ? ringAssetHead(a) : `<div class="hint">Click a node or a chip to load its charts. Click again to clear. Hover a node for its gates. Keys 1 / 2 switch the layer.</div>`);
   renderBook();
 }
@@ -4901,6 +4957,7 @@ function ringFlipHtml(tf) {
   host.addEventListener('click', ev => {
     const ly = ev.target.closest('.rg-layers .ly');
     if (ly) { setLayer(ly.dataset.ly); return; }
+    if (ev.target.closest('.rg-hide')) { toggleAssets(); return; }
     const row = ev.target.closest('.rg-row');
     if (row) { selectAsset(row.dataset.t === curTicker ? null : row.dataset.t); return; }
     const nd = ev.target.closest('.rg-node');

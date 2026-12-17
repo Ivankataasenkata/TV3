@@ -35,6 +35,13 @@ only** — it never places, sizes or suggests orders.
   when high-impact USD news is under an hour away); the status and a
   countdown sit at the right end of the NSDT bar. Not backtested — display
   only, it never places orders.
+- **Hide the assets panel**: the » button next to L1 / L2 (or key **A**) folds
+  the right assets column to a thin strip that keeps L1 / L2 and « to open
+  it again; the charts take the freed width. The choice is remembered.
+- **Laptop layout**: works on 1280–1536 px wide screens. Panel headers wrap
+  their buttons to a second row instead of cutting them off, and the
+  calendar, assets column and top bars are more compact on small or short
+  windows.
 - Order-book **bid/ask pressure** bar with a BUYING / SELLING / BALANCED
   verdict.
 - Economic-calendar line, drawing tools (trend/level/ray/rect/pen/text)
