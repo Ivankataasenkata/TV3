@@ -333,13 +333,28 @@ def _ot_candles(code, tf, bars, minutes=None):
     now = time.time()
     p0 = int(now // 300) * 300
     if c5[-1]["t"] < p0 and c5[-1]["t"] >= p0 - 3 * 300:
-        prev = c5[-1]["c"]
         live = None
         with _live_lock:
             for tk, b in _live.items():
                 if b["t"] == p0 and _futures_code(tk) == code:
                     live = dict(b)
                     break
+            done = {b["t"]: dict(b) for tk, b in _live_prev.items() if _futures_code(tk) == code}
+        # the bar(s) BETWEEN the venue's last published bar and the forming
+        # one (bug found 2026-12-27): right after a boundary the just-closed
+        # bar is often not published yet; appending only the forming bar
+        # left a HOLE in the 5m grid, and _aggregate_utc (which groups by
+        # count) then cut the 10m candles on the wrong boundary -- measured
+        # on XRP: a "10m" candle starting at 12:25. Filled from the live
+        # sampler's finished bucket when it has one, else flat at the
+        # previous close; the venue's real bar replaces it on the next refresh.
+        t = c5[-1]["t"] + 300
+        while t < p0:
+            prev, b = c5[-1]["c"], done.get(t)
+            c5.append({"t": t, "o": prev, "h": max(prev, b["h"]), "l": min(prev, b["l"]), "c": b["c"], "v": 0.0} if b
+                      else {"t": t, "o": prev, "h": prev, "l": prev, "c": prev, "v": 0.0})
+            t += 300
+        prev = c5[-1]["c"]
         if live is not None:
             c5.append({"t": p0, "o": prev, "h": max(prev, live["h"]), "l": min(prev, live["l"]),
                        "c": live["c"], "v": 0.0})
@@ -589,7 +604,15 @@ def _get_payload(ticker):
     ticker = ticker.upper()
     with _payload_lock:
         hit = _payload_cache.get(ticker)
-        if hit and time.time() - hit["generated_at"] < PAYLOAD_TTL:
+        # ... and only inside the SAME 5-minute bucket (bug found 2026-12-27,
+        # user: "are refreshed the 5 min candles and 10 min candles on the
+        # 15 min graphs and 30 min graphs"): a payload built in the last
+        # minute before a candle boundary was handed to the first cascade
+        # request after it, which then cached it for the whole new bucket --
+        # the 15M / 30M / 1H / 4H panels missed the new candle for 5 minutes
+        # and, having the wrong last bar, ignored the live price too
+        now = time.time()
+        if hit and now - hit["generated_at"] < PAYLOAD_TTL and int(hit["generated_at"] // 300) == int(now // 300):
             return hit
     data = _build_payload(ticker)
     if data is not None:
@@ -985,6 +1008,7 @@ def api_tv2_cascade(ticker):
 # ---------------------------------------------------------------------------
 LIVE_POLL = 2.0
 _live = {}
+_live_prev = {}
 _live_want = {}
 _live_lock = threading.Lock()
 
@@ -1516,6 +1540,8 @@ def _live_sampler():
             with _live_lock:
                 cur = _live.get(tk)
                 if not cur or cur["t"] != p0:
+                    if cur:
+                        _live_prev[tk] = cur        # the bucket that just closed (see _ot_candles)
                     o = cur["c"] if cur else mark
                     cur = {"t": p0, "o": o, "h": max(o, mark), "l": min(o, mark), "c": mark}
                 else:
@@ -1560,36 +1586,39 @@ PAGE = r"""<!doctype html>
 <style>
   :root {
     color-scheme: dark;
-    --bg: #0a171c; --panel: #0e2026; --panel-2: #122a31;
-    --border: #1b3942; --border-2: #27505a;
-    --text: #e3f1ef; --muted: #8fb0b4; --dim: #5a7c81;
-    --accent: #27c4b4; --accent-soft: #6fe0d2;
-    --up: #23d6be; --down: #a763f0;
+    --bg: #949494; --panel: #9c9c9d; --panel-2: #8b8c8e;
+    --border: #7b7c7f; --border-2: #989a9f;
+    --text: #14161a; --muted: #2c2f36; --dim: #3a3d44;
+    --accent: #3a46b8; --accent-soft: #2a3594;
+    --up: #3a46b8; --down: #14161c;
   }
   * { box-sizing: border-box; }
-  html { scrollbar-color: #1b3942 #0a171c; }
+  html { scrollbar-color: #7b7c7f #949494; }
   html, body { height: 100%; }
   body { margin: 0; color: var(--text);
-         background: radial-gradient(1100px 420px at 75% -120px, #123b40 0%, var(--bg) 60%) fixed;
+         background: radial-gradient(1100px 420px at 75% -120px, #949494 0%, var(--bg) 60%) fixed;
          font: 13px/1.5 Inter, system-ui, "Segoe UI", sans-serif;
          font-variant-numeric: tabular-nums;
          /* one continuous terminal screen: top bar / instrument strip /
             cascade filling the rest / status line -- no page scroll */
          display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
-  ::selection { background: rgba(39,196,180,.35); }
+  ::selection { background: rgba(58,70,184,.35); }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
-  ::-webkit-scrollbar-thumb { background: #1b3942; border-radius: 6px; border: 2px solid #0a171c; }
+  ::-webkit-scrollbar-thumb { background: #7b7c7f; border-radius: 6px; border: 2px solid #949494; }
   ::-webkit-scrollbar-track { background: transparent; }
   #top { position: sticky; top: 0; z-index: 10;
-         background: rgba(10,12,16,.88); backdrop-filter: blur(10px);
+         background: rgba(158,158,160,.88); backdrop-filter: blur(10px);
          border-bottom: 1px solid var(--border); display: flex; align-items: center;
          gap: 14px; padding: 9px 18px; flex-wrap: wrap; }
-  #top h1 { font-size: 17px; margin: 0; color: #f2f5fa; font-weight: 800;
+  #top h1 { font-size: 17px; margin: 0; color: #0b0c0f; font-weight: 800;
             letter-spacing: 1.5px; display: flex; align-items: center; gap: 8px; }
   #top h1::before { content: ""; width: 9px; height: 9px; border-radius: 2px;
-                    background: linear-gradient(135deg, var(--accent), #7aa2ff);
-                    box-shadow: 0 0 10px rgba(39,196,180,.8); }
+                    background: linear-gradient(135deg, var(--accent), #0a41c1);
+                    box-shadow: 0 0 10px rgba(58,70,184,.8); }
   #top h1 span { color: var(--accent-soft); }
+  #themebtn { margin-left: auto; font: inherit; font-size: 10px; font-weight: 800; letter-spacing: 1.2px; cursor: pointer;
+              color: var(--text); background: var(--panel-2); border: 1px solid var(--border-2); border-radius: 7px; padding: 3px 10px; }
+  #themebtn:hover { border-color: var(--accent); color: var(--accent-soft); }
   /* layout redesign (2026-12-06, user's sketch): asset list = collapsible
      LEFT sidebar, calendar line = fixed BOTTOM bar, 4H chart on top with
      the lower timeframes in a row under it */
@@ -1614,18 +1643,18 @@ PAGE = r"""<!doctype html>
   /* BIG SCREEN (user 2026-12-02 "if we select an asset show it on the big
      screen"): one card's chart over the whole board */
 
-  .casc-tools button.bell { padding: 0 7px; } .casc-tools button.bell.on { border-color: rgba(227,195,90,.55); background: rgba(227,195,90,.12); }
+  .casc-tools button.bell { padding: 0 7px; } .casc-tools button.bell.on { border-color: rgba(168,128,10,.55); background: rgba(168,128,10,.12); }
 
   #toasts { position: fixed; top: 58px; right: 18px; z-index: 200; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
-  .toast { pointer-events: auto; background: #0e2026; border: 1px solid rgba(227,195,90,.6); border-left: 4px solid #5fe6d6; border-radius: 8px;
-           padding: 8px 12px; font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.6); min-width: 260px; cursor: pointer; animation: toastin .25s ease; }
+  .toast { pointer-events: auto; background: #9c9c9d; border: 1px solid rgba(168,128,10,.6); border-left: 4px solid #2a3594; border-radius: 8px;
+           padding: 8px 12px; font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.18); min-width: 260px; cursor: pointer; animation: toastin .25s ease; }
   .toast.long { border-left-color: var(--up); } .toast.short { border-left-color: var(--down); }
   .toast b { font-weight: 800; } .toast small { color: var(--dim); display: block; margin-top: 2px; }
   .toast .tl { display: inline-block; font-size: 9px; font-weight: 900; letter-spacing: 1.2px; padding: 1px 6px; margin-right: 7px;
-               border-radius: 4px; background: #ffd24a; color: #081317; vertical-align: 1px; }
+               border-radius: 4px; background: #7d5a00; color: #ffffff; vertical-align: 1px; }
   .toast.labeled small { white-space: normal; line-height: 1.45; }
   #nsbar .auto-st { margin-left: auto; padding-left: 12px; font-size: 10px; color: var(--dim); white-space: nowrap; }
-  #nsbar .auto-st b { color: #081317; background: #ffd24a; border-radius: 4px; padding: 0 5px; margin-right: 5px; font-size: 9px; letter-spacing: 1px; }
+  #nsbar .auto-st b { color: #ffffff; background: #7d5a00; border-radius: 4px; padding: 0 5px; margin-right: 5px; font-size: 9px; letter-spacing: 1px; }
   @keyframes toastin { from { transform: translateX(20px); opacity: 0; } to { transform: none; opacity: 1; } }
 
   /* LANES (2026-12-01, v3 -- the user kept the idea, dropped the stacked
@@ -1648,7 +1677,7 @@ PAGE = r"""<!doctype html>
      in time order, coloured by severity, scrolling sideways; the
      instrument stats (24h, OI, volume, channel, feed) are gone. */
   #head { flex: none; display: flex; align-items: center; gap: 10px; margin: 0;
-          background: rgba(15,19,27,.55); border-bottom: 1px solid var(--border);
+          background: rgba(158,158,160,.55); border-bottom: 1px solid var(--border);
           padding: 5px 14px; overflow: hidden; }
   /* the calendar LINE lives in a bar at the very bottom (2026-12-06) */
 
@@ -1658,7 +1687,7 @@ PAGE = r"""<!doctype html>
   #head .wiz-head { box-shadow: none; }
   #head .sym { display: flex; align-items: baseline; gap: 9px; padding-right: 14px; flex: none;
                border-right: 1px solid var(--border); }
-  #head .tk { font-size: 16px; font-weight: 800; color: #f2f5fa; letter-spacing: .4px; }
+  #head .tk { font-size: 16px; font-weight: 800; color: #0b0c0f; letter-spacing: .4px; }
   #head .px { font-size: 14px; font-weight: 800; font-variant-numeric: tabular-nums; }
   #head .px small { font-size: 11px; font-weight: 700; margin-left: 5px; }
 
@@ -1666,23 +1695,23 @@ PAGE = r"""<!doctype html>
      green NSDT line, red = below a red one, grey = neither; tf switch at
      the left, four small dots per chip = 15M / 30M / 1H / 4H at once */
   #nsbar { flex: none; display: flex; align-items: center; gap: 6px; padding: 4px 14px;
-           background: rgba(15,19,27,.45); border-bottom: 1px solid var(--border);
+           background: rgba(158,158,160,.45); border-bottom: 1px solid var(--border);
            overflow-x: auto; white-space: nowrap; font-size: 11px; scrollbar-width: thin; }
   #nsbar .lbl { font-size: 9px; font-weight: 800; letter-spacing: 1.1px; color: var(--dim); margin-right: 2px; }
   #nsbar .tfb { display: inline-flex; gap: 2px; margin-right: 6px; }
   #nsbar .tfb button { font-size: 10px; font-weight: 800; padding: 2px 7px; border-radius: 5px; cursor: pointer;
                        background: transparent; color: var(--muted); border: 1px solid var(--border-2); box-shadow: none; }
-  #nsbar .tfb button.on { color: var(--text); border-color: var(--accent); background: rgba(39,196,180,.12); }
+  #nsbar .tfb button.on { color: var(--text); border-color: var(--accent); background: rgba(58,70,184,.12); }
   #nsbar .cnt { font-weight: 800; margin-right: 6px; }
   #nsbar .nsc { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px; cursor: pointer;
                 font-weight: 800; letter-spacing: .3px; border: 1px solid var(--border-2); color: var(--dim); }
-  #nsbar .nsc.G { color: #3ddc97; border-color: rgba(61,220,151,.7); background: rgba(61,220,151,.1); }
-  #nsbar .nsc.R { color: #f2544f; border-color: rgba(242,84,79,.7); background: rgba(242,84,79,.1); }
+  #nsbar .nsc.G { color: #16925a; border-color: rgba(22,146,90,.7); background: rgba(22,146,90,.1); }
+  #nsbar .nsc.R { color: #cf3a35; border-color: rgba(207,58,53,.7); background: rgba(207,58,53,.1); }
   #nsbar .nsc.sel { box-shadow: 0 0 0 1px var(--text); }
   #nsbar .nsc .dd { display: inline-flex; gap: 2px; }
-  #nsbar .nsc .dd i { width: 5px; height: 5px; border-radius: 50%; background: #2a3a40; }
-  #nsbar .nsc .dd i.G { background: #3ddc97; } #nsbar .nsc .dd i.R { background: #f2544f; }
-  #nsbar .nsc .dd i.cur { outline: 1px solid rgba(255,255,255,.55); }
+  #nsbar .nsc .dd i { width: 5px; height: 5px; border-radius: 50%; background: #727275; }
+  #nsbar .nsc .dd i.G { background: #16925a; } #nsbar .nsc .dd i.R { background: #cf3a35; }
+  #nsbar .nsc .dd i.cur { outline: 1px solid rgba(0,0,0,0.44); }
 
   /* ── RING view (2026-12-06, user's sketch): news panel at the left, the
      assets on a ring in the centre, the selected asset's 1H / 30M / 15M /
@@ -1691,31 +1720,31 @@ PAGE = r"""<!doctype html>
   #ring[hidden] { display: none; }
 
   #news { flex: none; width: 250px; min-height: 0; display: flex; flex-direction: column;
-          border-right: 1px solid var(--border-2); background: rgba(10,12,16,.92); }
+          border-right: 1px solid var(--border-2); background: rgba(158,158,160,.92); }
   #news.closed { width: 58px; }
   .nw-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); }
-  .nw-head b { font-size: 10px; font-weight: 800; letter-spacing: 1.4px; color: #bfe7e1; }
+  .nw-head b { font-size: 10px; font-weight: 800; letter-spacing: 1.4px; color: #22252d; }
   .nw-tg { flex: none; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; border-radius: 5px;
            border: 1px solid var(--border-2); color: var(--muted); cursor: pointer; font-size: 11px; }
-  .nw-tg:hover { color: var(--text); border-color: rgba(255,255,255,.35); }
+  .nw-tg:hover { color: var(--text); border-color: rgba(0,0,0,0.28); }
   .nw-low { margin-left: auto; font-size: 9px; font-weight: 800; letter-spacing: .8px; padding: 2px 6px; border-radius: 5px; cursor: pointer; user-select: none;
             color: var(--dim); border: 1px solid var(--border-2); }
-  .nw-low:hover { color: var(--text); border-color: rgba(255,255,255,.35); } .nw-low.on { color: #fff; background: var(--accent); border-color: var(--accent); }
-  .nw-lowhint { flex: none; margin: 0 10px 6px; padding: 5px 8px; border-radius: 7px; border: 1px dashed rgba(79,165,139,.5); display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10px; color: var(--muted); }
-  .nw-lowhint:hover { background: rgba(79,165,139,.08); }
-  .nw-lowhint .dot { width: 7px; height: 7px; border-radius: 50%; background: #23d6be; flex: none; }
-  .nw-lowhint .cd { font-weight: 800; color: #23d6be; font-variant-numeric: tabular-nums; flex: none; }
+  .nw-low:hover { color: var(--text); border-color: rgba(0,0,0,0.28); } .nw-low.on { color: #fff; background: var(--accent); border-color: var(--accent); }
+  .nw-lowhint { flex: none; margin: 0 10px 6px; padding: 5px 8px; border-radius: 7px; border: 1px dashed rgba(58,70,184,.5); display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 10px; color: var(--muted); }
+  .nw-lowhint:hover { background: rgba(58,70,184,.08); }
+  .nw-lowhint .dot { width: 7px; height: 7px; border-radius: 50%; background: #3a46b8; flex: none; }
+  .nw-lowhint .cd { font-weight: 800; color: #3a46b8; font-variant-numeric: tabular-nums; flex: none; }
   .nw-lowhint .ev { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #news.closed .nw-low, #news.closed .nw-lowhint .ev { display: none; } #news.closed .nw-lowhint { margin: 0 5px 6px; padding: 4px; justify-content: center; }
   .nw-next { flex: none; margin: 8px 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-2);
              background: var(--panel-2); display: flex; flex-direction: column; gap: 3px; }
   .nw-next .lbl { font-size: 9px; font-weight: 800; letter-spacing: 1.3px; color: var(--dim); }
-  .nw-next .cd { font-size: 20px; font-weight: 800; color: #5fe6d6; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .nw-next .cd { font-size: 20px; font-weight: 800; color: #2a3594; font-variant-numeric: tabular-nums; line-height: 1.1; }
   .nw-next .ev { font-size: 11px; color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .nw-next.red { border-color: rgba(216,100,92,.6); box-shadow: inset 3px 0 0 #a763f0; }
-  .nw-next.yellow { border-color: rgba(43,217,197,.6); box-shadow: inset 3px 0 0 #2bd9c5; }
-  .nw-next.green { border-color: rgba(79,165,139,.6); box-shadow: inset 3px 0 0 #23d6be; }
-  .nw-next.soon .cd { color: #ffb4b4; animation: livepulse 1.4s ease-in-out infinite; }
+  .nw-next.red { border-color: rgba(20,22,28,.6); box-shadow: inset 3px 0 0 #14161c; }
+  .nw-next.yellow { border-color: rgba(58,70,184,.6); box-shadow: inset 3px 0 0 #4a57c9; }
+  .nw-next.green { border-color: rgba(58,70,184,.6); box-shadow: inset 3px 0 0 #3a46b8; }
+  .nw-next.soon .cd { color: #b3261e; animation: livepulse 1.4s ease-in-out infinite; }
   #news.closed .nw-next { margin: 8px 5px; padding: 6px 4px; align-items: center; text-align: center; }
   #news.closed .nw-next .cd { font-size: 12px; }
   #news.closed .nw-next .ev { font-size: 9px; max-width: 46px; }
@@ -1725,14 +1754,14 @@ PAGE = r"""<!doctype html>
   .nw-row { display: grid; grid-template-columns: 38px 34px 1fr; gap: 6px; align-items: center; padding: 3px 6px; border-radius: 5px;
             font-size: 10.5px; line-height: 1.25; border-left: 3px solid transparent; }
   .nw-row .t { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 700; }
-  .nw-row .c { font-weight: 800; color: #e4ecff; font-size: 10px; }
+  .nw-row .c { font-weight: 800; color: #0a40c1; font-size: 10px; }
   .nw-row .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
   .nw-row .n i { font-style: normal; font-size: 9px; font-weight: 800; padding: 0 4px; border-radius: 6px; border: 1px solid currentColor; margin-left: 4px; }
-  .nw-row.red { border-left-color: #a763f0; } .nw-row.yellow { border-left-color: #2bd9c5; } .nw-row.green { border-left-color: #23d6be; }
-  .nw-row.red .t { color: #ff8a8a; } .nw-row.yellow .t { color: #5fe6d6; } .nw-row.green .t { color: var(--up); }
+  .nw-row.red { border-left-color: #14161c; } .nw-row.yellow { border-left-color: #4a57c9; } .nw-row.green { border-left-color: #3a46b8; }
+  .nw-row.red .t { color: #b3261e; } .nw-row.yellow .t { color: #2a3594; } .nw-row.green .t { color: var(--up); }
   .nw-row.past { opacity: .4; }
-  .nw-row.cur { background: rgba(216,100,92,.14); outline: 1px solid rgba(216,100,92,.5); opacity: 1; }
-  .nw-row.next { background: rgba(39,196,180,.16); outline: 1px solid rgba(39,196,180,.65); }
+  .nw-row.cur { background: rgba(20,22,28,.14); outline: 1px solid rgba(20,22,28,.5); opacity: 1; }
+  .nw-row.next { background: rgba(58,70,184,.16); outline: 1px solid rgba(58,70,184,.65); }
   .nw-note { color: var(--dim); font-size: 10.5px; padding: 10px; }
   #rg-grid { flex: 1; min-width: 0; min-height: 0; display: grid; gap: 8px; padding: 8px;
              grid-template-columns: repeat(6, 1fr); grid-template-rows: minmax(0, 1.15fr) minmax(0, 1fr); }
@@ -1754,19 +1783,19 @@ PAGE = r"""<!doctype html>
   .rg-layers .ly { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 5px 6px; border-radius: 7px; cursor: pointer;
                    border: 1px solid var(--border-2); background: var(--panel-2); color: var(--muted); font-size: 11px; font-weight: 800; letter-spacing: 1px; user-select: none; }
   .rg-layers .ly small { font-size: 9px; font-weight: 700; letter-spacing: .6px; color: var(--dim); }
-  .rg-layers .ly:hover { color: var(--text); border-color: rgba(255,255,255,.3); }
-  .rg-layers .ly.on { color: #e3f1ef; background: #221f1a; border-color: #1d5c55; box-shadow: inset 0 -2px 0 #27c4b4; } .rg-layers .ly.on small { color: #cfe5e1; }
+  .rg-layers .ly:hover { color: var(--text); border-color: rgba(0,0,0,0.24); }
+  .rg-layers .ly.on { color: #14161a; background: #85868a; border-color: #3a46b8; box-shadow: inset 0 -2px 0 #3a46b8; } .rg-layers .ly.on small { color: #4a8177; }
   .rg-top .hint { font-size: 10px; color: var(--dim); line-height: 1.4; }
-  .rg-top b.ttl { display: block; font-size: 10px; letter-spacing: 1.4px; color: #bfe7e1; margin-bottom: 6px; }
+  .rg-top b.ttl { display: block; font-size: 10px; letter-spacing: 1.4px; color: #22252d; margin-bottom: 6px; }
   .rg-top .chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
   .rg-chip { font-size: 9.5px; font-weight: 800; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border-2); color: var(--dim); white-space: nowrap; }
-  .rg-chip.long { color: var(--up); border-color: rgba(79,165,139,.6); background: rgba(79,165,139,.1); }
-  .rg-chip.short { color: var(--down); border-color: rgba(216,100,92,.6); background: rgba(216,100,92,.1); }
-  .rg-chip.with { box-shadow: inset 0 0 0 1px rgba(255,255,255,.18); }
+  .rg-chip.long { color: var(--up); border-color: rgba(58,70,184,.6); background: rgba(58,70,184,.1); }
+  .rg-chip.short { color: var(--down); border-color: rgba(20,22,28,.6); background: rgba(20,22,28,.1); }
+  .rg-chip.with { box-shadow: inset 0 0 0 1px rgba(0,0,0,0.144); }
   .rg-top .leg { margin-top: 6px; line-height: 1.5; color: var(--dim); }
   .rg-top .leg i { font-style: normal; font-weight: 800; padding: 0 5px; border-radius: 7px; color: #000; margin-right: 2px; }
   .rg-centre { grid-column: 3 / 5; grid-row: 1; position: relative; min-width: 0; min-height: 0; border-radius: 10px;
-               border: 1px solid var(--border); background: radial-gradient(circle at 50% 50%, rgba(39,196,180,.08), transparent 65%); overflow: hidden; }
+               border: 1px solid var(--border); background: radial-gradient(circle at 50% 50%, rgba(58,70,184,.08), transparent 65%); overflow: hidden; }
   .rg-centre svg { display: block; width: 100%; height: 100%; }
   .rg-centre { display: flex; flex-direction: column; align-items: stretch; grid-column: 3 / 5; grid-row: 1; }
   #rg-svgbox { flex: 1 1 0; min-height: 180px; position: relative; }
@@ -1811,7 +1840,7 @@ PAGE = r"""<!doctype html>
      layer buttons + « to open it again; key A toggles; localStorage tv3AssetsPanel */
   .rg-hide { flex: none; width: 24px; display: flex; align-items: center; justify-content: center; border-radius: 7px; cursor: pointer; user-select: none;
              border: 1px solid var(--border-2); color: var(--muted); font-size: 13px; font-weight: 800; }
-  .rg-hide:hover { color: var(--text); border-color: rgba(255,255,255,.35); }
+  .rg-hide:hover { color: var(--text); border-color: rgba(0,0,0,0.28); }
   #rg-grid.two.noassets { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 46px; }
   #rg-grid.l1.noassets { grid-template-columns: minmax(0, .88fr) minmax(0, 1fr) 46px; }
   #rg-grid.l3.noassets { grid-template-columns: minmax(0, 1fr) 46px; }
@@ -1839,49 +1868,49 @@ PAGE = r"""<!doctype html>
     .nw-head { padding: 5px 10px; }
   }
   .ladder-btns { flex: none; height: 26px; box-sizing: border-box; display: flex; align-items: center; gap: 4px 12px; padding: 0 10px; overflow: hidden; white-space: nowrap;
-                 border-bottom: 1px solid var(--border); background: rgba(255,255,255,.015); font-size: 9px; font-weight: 800; letter-spacing: 1px; color: var(--dim); }
+                 border-bottom: 1px solid var(--border); background: rgba(0,0,0,0.012); font-size: 9px; font-weight: 800; letter-spacing: 1px; color: var(--dim); }
   .ladder-btns .grp { display: inline-flex; align-items: center; gap: 4px; flex: none; }
   .ladder-btns .grp b { margin-right: 2px; color: var(--dim); cursor: help; }
   .ladder-btns button { font-family: inherit; font-weight: 800; font-size: 9.5px; line-height: 1; letter-spacing: .3px; padding: 3px 6px; border-radius: 5px; cursor: pointer;
                         white-space: nowrap; color: var(--c); background: transparent; border: 1px solid color-mix(in srgb, var(--c) 50%, transparent); }
   .ladder-btns button:hover { background: color-mix(in srgb, var(--c) 18%, transparent); }
-  .ladder-btns button.on { background: var(--c); border-color: var(--c); color: #081317; }
+  .ladder-btns button.on { background: var(--c); border-color: var(--c); color: #ffffff; }
   .casc-cell svg.news, .casc-cell svg.rungs { flex: none; }
   .casc-cell text.nwc.soon { animation: livepulse 1.4s ease-in-out infinite; }
   .casc-cell [data-ld="news"] { cursor: pointer; }
-  .rg-board b.ttl { display: block; font-size: 9.5px; letter-spacing: 1.4px; color: #bfe7e1; margin: 0 2px 5px; }
+  .rg-board b.ttl { display: block; font-size: 9.5px; letter-spacing: 1.4px; color: #22252d; margin: 0 2px 5px; }
   .rg-chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .rg-row { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px 3px 4px; border-radius: 7px; cursor: pointer; font-size: 10.5px;
-            border: 1px solid var(--border-2); background: rgba(255,255,255,.02); }
-  .rg-row:hover { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.3); }
-  .rg-row.sel { background: rgba(39,196,180,.18); border-color: rgba(39,196,180,.7); }
+            border: 1px solid var(--border-2); background: rgba(0,0,0,0.016); }
+  .rg-row:hover { background: rgba(0,0,0,0.04); border-color: rgba(0,0,0,0.24); }
+  .rg-row.sel { background: rgba(58,70,184,.18); border-color: rgba(58,70,184,.7); }
   .rg-row .tb { width: 14px; height: 14px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 8px; font-weight: 800; color: #000; }
-  .rg-row .tk { font-weight: 800; color: #fff; letter-spacing: .3px; }
+  .rg-row .tk { font-weight: 800; color: #0b0c0f; letter-spacing: .3px; }
   .rg-row .ch { font-weight: 700; font-variant-numeric: tabular-nums; font-size: 10px; }
   .rg-row .dots { display: flex; gap: 1.5px; }
-  .rg-row .dots i { width: 6px; height: 6px; border-radius: 1.5px; background: #1b3942; }
-  .rg-row .dots i.long { background: #23d6be; } .rg-row .dots i.short { background: #a763f0; }
-  .rg-row .dots i.with { outline: 1px solid rgba(255,255,255,.5); }
-  .rg-row .dots i.flip { background: #7deedd; }
+  .rg-row .dots i { width: 6px; height: 6px; border-radius: 1.5px; background: #7b7c7f; }
+  .rg-row .dots i.long { background: #3a46b8; } .rg-row .dots i.short { background: #14161c; }
+  .rg-row .dots i.with { outline: 1px solid rgba(0,0,0,0.4); }
+  .rg-row .dots i.flip { background: #2a3594; }
   .rg-board .leg { font-size: 9px; color: var(--dim); margin: 6px 2px 0; line-height: 1.4; }
-  .casc-head .src { font-size: 9px; font-weight: 800; letter-spacing: .5px; padding: 0 6px; border-radius: 7px; color: #ffb35b; border: 1px solid rgba(255,179,91,.55); }
+  .casc-head .src { font-size: 9px; font-weight: 800; letter-spacing: .5px; padding: 0 6px; border-radius: 7px; color: #c26a12; border: 1px solid rgba(194,106,18,.55); }
   .rg-empty { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--dim); font-size: 11px; letter-spacing: .5px;
               border: 1px dashed var(--border-2); border-radius: 10px; }
   .rg-node { cursor: pointer; }
   .rg-node .nd { transition: transform .18s ease; transform-box: fill-box; transform-origin: center; }
   .rg-node:hover .nd { transform: scale(1.1); }
-  .rg-node .halo { fill: none; stroke: #27c4b4; stroke-width: 0; opacity: 0; transform-box: fill-box; transform-origin: center; }
+  .rg-node .halo { fill: none; stroke: #3a46b8; stroke-width: 0; opacity: 0; transform-box: fill-box; transform-origin: center; }
   .rg-node.sel .halo { stroke-width: 3; opacity: .7; }
   .rg-node.sel circle.body { filter: url(#rgGlow); }
-  .rg-node.pulse .halo { stroke: #ffd24a; stroke-width: 4; animation: rgpulse .9s ease-out 4; }
+  .rg-node.pulse .halo { stroke: #7d5a00; stroke-width: 4; animation: rgpulse .9s ease-out 4; }
   @keyframes rgpulse { 0% { opacity: .95; transform: scale(.9); } 100% { opacity: 0; transform: scale(2); } }
-  .rg-node .pill { fill: rgba(12,12,13,.85); stroke: rgba(255,255,255,.08); }
-  .rg-spoke { stroke: #27c4b4; stroke-width: 1.2; stroke-dasharray: 2,4; opacity: .6; }
-  .rg-centre { background: radial-gradient(circle at 50% 50%, rgba(39,196,180,.14), rgba(39,196,180,.03) 45%, transparent 70%),
-               linear-gradient(180deg, #102830 0%, #0b0f16 100%); border: 1px solid var(--border-2); box-shadow: inset 0 0 60px rgba(0,0,0,.35); }
+  .rg-node .pill { fill: rgba(158,158,160,.85); stroke: rgba(0,0,0,0.064); }
+  .rg-spoke { stroke: #3a46b8; stroke-width: 1.2; stroke-dasharray: 2,4; opacity: .6; }
+  .rg-centre { background: radial-gradient(circle at 50% 50%, rgba(58,70,184,.14), rgba(58,70,184,.03) 45%, transparent 70%),
+               linear-gradient(180deg, #99999a 0%, #919192 100%); border: 1px solid var(--border-2); box-shadow: inset 0 0 60px rgba(0,0,0,0.105); }
   .rg-top { padding: 10px 12px 8px; display: flex; flex-direction: column; gap: 6px; }
   .rg-top .ah { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-  .rg-top .ah .tk { font-size: 18px; font-weight: 800; color: #fff; letter-spacing: .4px; }
+  .rg-top .ah .tk { font-size: 18px; font-weight: 800; color: #0b0c0f; letter-spacing: .4px; }
   .rg-top .ah .px { font-size: 13px; font-weight: 800; font-variant-numeric: tabular-nums; }
   .rg-top .ah .px small { font-size: 10.5px; margin-left: 4px; }
   .rg-top .ah .tier { font-size: 10px; font-weight: 800; padding: 1px 7px; border-radius: 8px; color: #000; }
@@ -1891,8 +1920,8 @@ PAGE = r"""<!doctype html>
   .rg-top .book { margin-top: 4px; }
   .rg-top .book .bt { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: 10px; font-weight: 800; letter-spacing: .5px; margin-bottom: 3px; }
   .rg-top .book .bt .vd { font-size: 9px; letter-spacing: 1.2px; border: 1px solid currentColor; border-radius: 6px; padding: 1px 6px; }
-  .rg-top .book .bar { height: 7px; border-radius: 4px; overflow: hidden; background: #a763f0; }
-  .rg-top .book .bar i { display: block; height: 100%; background: #23d6be; border-right: 2px solid #0a171c; }
+  .rg-top .book .bar { height: 7px; border-radius: 4px; overflow: hidden; background: #14161c; }
+  .rg-top .book .bar i { display: block; height: 100%; background: #3a46b8; border-right: 2px solid #949494; }
   .rg-top .book small.dim { color: var(--dim); font-size: 9.5px; }
   .rg-top .book .bts { margin-top: 3px; font-size: 9px; color: var(--dim); letter-spacing: .3px; }
   /* red / green FRAME markers (2026-12-12; same day the chips moved to
@@ -1907,42 +1936,42 @@ PAGE = r"""<!doctype html>
   .rg-top .bias b { color: var(--text); }
   .rg-top .tfgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 4px; }
   .rg-tf { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 3px; border-radius: 7px; border: 1px solid var(--border-2);
-           background: rgba(255,255,255,.02); font-size: 9.5px; color: var(--dim); line-height: 1.15; }
+           background: rgba(0,0,0,0.016); font-size: 9.5px; color: var(--dim); line-height: 1.15; }
   .rg-tf b { font-size: 9px; letter-spacing: .8px; color: var(--muted); }
   .rg-tf i { font-style: normal; font-size: 12px; font-weight: 800; }
   .rg-tf small { font-size: 8.5px; font-weight: 700; color: var(--dim); }
-  .rg-tf.long { border-color: rgba(79,165,139,.55); background: rgba(79,165,139,.1); } .rg-tf.long i { color: var(--up); }
-  .rg-tf.short { border-color: rgba(216,100,92,.55); background: rgba(216,100,92,.1); } .rg-tf.short i { color: var(--down); }
-  .rg-tf.with { box-shadow: 0 0 0 1px rgba(255,255,255,.22) inset; } .rg-tf.with small { color: #5fe6d6; }
-  .rg-tf.flip i::after { content: '⇄'; font-size: 9px; margin-left: 2px; color: #7deedd; }
+  .rg-tf.long { border-color: rgba(58,70,184,.55); background: rgba(58,70,184,.1); } .rg-tf.long i { color: var(--up); }
+  .rg-tf.short { border-color: rgba(20,22,28,.55); background: rgba(20,22,28,.1); } .rg-tf.short i { color: var(--down); }
+  .rg-tf.with { box-shadow: 0 0 0 1px rgba(0,0,0,0.176) inset; } .rg-tf.with small { color: #2a3594; }
+  .rg-tf.flip i::after { content: '⇄'; font-size: 9px; margin-left: 2px; color: #2a3594; }
   .rg-top .leg { margin-top: auto; font-size: 9.5px; line-height: 1.45; border-top: 1px solid var(--border); padding-top: 5px; }
   .rg-top .hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
   #rg-tip .ah { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; margin-bottom: 4px; }
-  #rg-tip .ah .tk { font-size: 13px; font-weight: 800; color: #fff; }
+  #rg-tip .ah .tk { font-size: 13px; font-weight: 800; color: #0b0c0f; }
   #rg-tip .tfgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; margin: 4px 0; }
-  #rg-tip .hint { color: #2c4a50; margin-top: 4px; font-size: 10px; }
-  .nw-head { background: rgba(255,255,255,.02); }
-  .nw-next { background: linear-gradient(180deg, rgba(255,255,255,.04), rgba(255,255,255,.01)); position: relative; overflow: hidden; }
-  .nw-next .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: rgba(255,255,255,.07); }
-  .nw-next .bar i { display: block; height: 100%; background: #5fe6d6; }
-  .nw-next.red .bar i { background: #a763f0; } .nw-next.green .bar i { background: #23d6be; }
-  .nw-day { position: sticky; top: 0; z-index: 1; background: rgba(10,12,16,.96); padding: 7px 4px 4px; }
+  #rg-tip .hint { color: #5a5d64; margin-top: 4px; font-size: 10px; }
+  .nw-head { background: rgba(0,0,0,0.016); }
+  .nw-next { background: linear-gradient(180deg, rgba(0,0,0,0.032), rgba(0,0,0,0.008)); position: relative; overflow: hidden; }
+  .nw-next .bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: rgba(0,0,0,0.056); }
+  .nw-next .bar i { display: block; height: 100%; background: #2a3594; }
+  .nw-next.red .bar i { background: #14161c; } .nw-next.green .bar i { background: #3a46b8; }
+  .nw-day { position: sticky; top: 0; z-index: 1; background: rgba(158,158,160,.96); padding: 7px 4px 4px; }
   .nw-row { transition: background .12s ease; }
-  .nw-row:hover { background: rgba(255,255,255,.04); }
+  .nw-row:hover { background: rgba(0,0,0,0.032); }
   .nw-row .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; justify-self: center; }
-  .nw-row.red .dot { color: #a763f0; } .nw-row.yellow .dot { color: #2bd9c5; } .nw-row.green .dot { color: #23d6be; }
+  .nw-row.red .dot { color: #14161c; } .nw-row.yellow .dot { color: #4a57c9; } .nw-row.green .dot { color: #3a46b8; }
   .nw-row { grid-template-columns: 38px 10px 32px 1fr; }
-  .nw-row.cur { background: linear-gradient(90deg, rgba(216,100,92,.22), rgba(216,100,92,.06)); }
-  .nw-row.next { background: linear-gradient(90deg, rgba(39,196,180,.26), rgba(39,196,180,.06)); }
+  .nw-row.cur { background: linear-gradient(90deg, rgba(20,22,28,.22), rgba(20,22,28,.06)); }
+  .nw-row.next { background: linear-gradient(90deg, rgba(58,70,184,.26), rgba(58,70,184,.06)); }
   .rg-slot > .casc-cell { transition: border-color .15s ease, box-shadow .15s ease; }
-  .rg-slot > .casc-cell:hover { border-color: rgba(157,180,255,.45); }
-  .rg-empty { background: repeating-linear-gradient(135deg, rgba(255,255,255,.012) 0 8px, transparent 8px 16px); }
+  .rg-slot > .casc-cell:hover { border-color: rgba(58,70,184,.45); }
+  .rg-empty { background: repeating-linear-gradient(135deg, rgba(0,0,0,0.01) 0 8px, transparent 8px 16px); }
   #rg-tip { position: absolute; z-index: 5; pointer-events: none; min-width: 190px; max-width: 300px; padding: 8px 10px; border-radius: 8px;
-            background: rgba(12,16,23,.97); border: 1px solid var(--border-2); box-shadow: 0 10px 30px rgba(0,0,0,.5); font-size: 10.5px; color: var(--muted); }
+            background: rgba(158,158,160,.97); border: 1px solid var(--border-2); box-shadow: 0 10px 30px rgba(0,0,0,0.15); font-size: 10.5px; color: var(--muted); }
   #rg-tip[hidden] { display: none; }
-  #rg-tip b.t { color: #fff; font-size: 12px; }
+  #rg-tip b.t { color: #0b0c0f; font-size: 12px; }
   .casc-head .flip { font-size: 9px; font-weight: 800; letter-spacing: .5px; padding: 0 7px; border-radius: 8px;
-                     color: #7deedd; border: 1px solid rgba(255,210,122,.6); background: rgba(255,210,122,.1); white-space: nowrap; }
+                     color: #2a3594; border: 1px solid rgba(168,128,10,.6); background: rgba(168,128,10,.1); white-space: nowrap; }
 
      /* the long legend yields the height to the charts */
 
@@ -1953,7 +1982,7 @@ PAGE = r"""<!doctype html>
 
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--up);
           display: inline-block; margin-right: 7px; vertical-align: 1px;
-          box-shadow: 0 0 8px rgba(79,165,139,.9); animation: livepulse 2s ease-in-out infinite; }
+          box-shadow: 0 0 8px rgba(58,70,184,.9); animation: livepulse 2s ease-in-out infinite; }
   @keyframes livepulse { 50% { opacity: .35; } }
 
   /* candle cascade: 5m | 10m | 30m | 1h | 4h, bottom-aligned cone that
@@ -1964,61 +1993,61 @@ PAGE = r"""<!doctype html>
   /* each panel is its own framed card: header strip + price pane + ADX */
   .casc-cell { min-width: 0; position: relative; cursor: crosshair; user-select: none;
                touch-action: none; display: flex; flex-direction: column;
-               background: linear-gradient(180deg, #102830 0%, #0c2026 100%);
+               background: linear-gradient(180deg, #99999a 0%, #969697 100%);
                border: 1px solid var(--border-2);
                border-radius: 10px; overflow: hidden;
-               box-shadow: 0 8px 26px rgba(0,0,0,.4); }
+               box-shadow: 0 8px 26px rgba(0,0,0,0.12); }
   .casc-cell svg { display: block; width: 100%; }
   .casc-cell.fresh svg { animation: cascfade .35s ease; }
   .casc-head { flex: none; display: flex; align-items: center; gap: 9px; padding: 6px 10px;
-               border-bottom: 1px solid var(--border); background: rgba(255,255,255,.02);
+               border-bottom: 1px solid var(--border); background: rgba(0,0,0,0.016);
                font-size: 12.5px; white-space: nowrap; overflow: hidden; position: relative;
                flex-wrap: wrap; row-gap: 5px; }   /* 2026-12-17: a narrow (laptop) panel wraps its buttons / reads to a 2nd row instead of cutting them; cascHeadExtra gives the pane less height */
   /* time left until this panel's candle closes + how far it has formed */
-  .casc-head .cd { font-weight: 800; font-size: 12.5px; color: #5fe6d6; letter-spacing: .3px;
-                   background: rgba(43,217,197,.1); border: 1px solid rgba(43,217,197,.4);
+  .casc-head .cd { font-weight: 800; font-size: 12.5px; color: #2a3594; letter-spacing: .3px;
+                   background: rgba(58,70,184,.1); border: 1px solid rgba(58,70,184,.4);
                    padding: 1px 9px; border-radius: 5px; }
   .casc-head .prog { position: absolute; left: 0; bottom: 0; height: 2px; width: 0;
-                     background: linear-gradient(90deg, #2bd9c5, #5fe6d6); transition: width 1s linear; }
-  .casc-head .tf { font-weight: 800; font-size: 11.5px; color: #bfe7e1; letter-spacing: 1.3px;
-                   background: rgba(39,196,180,.14); border: 1px solid rgba(39,196,180,.4);
+                     background: linear-gradient(90deg, #4a57c9, #2a3594); transition: width 1s linear; }
+  .casc-head .tf { font-weight: 800; font-size: 11.5px; color: #22252d; letter-spacing: 1.3px;
+                   background: rgba(58,70,184,.14); border: 1px solid rgba(58,70,184,.4);
                    padding: 2px 9px; border-radius: 6px; }
   .casc-head .px { font-weight: 800; font-size: 14px; }
   .casc-head .pat { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 20px;
-                    border: 1px solid rgba(43,217,197,.55); color: #2bd9c5; background: rgba(43,217,197,.08);
+                    border: 1px solid rgba(58,70,184,.55); color: #4a57c9; background: rgba(58,70,184,.08);
                     overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  .casc-head .pat.acting.bull { border-color: rgba(79,165,139,.6); color: var(--up); background: rgba(79,165,139,.1); }
-  .casc-head .pat.acting.bear { border-color: rgba(216,100,92,.6); color: var(--down); background: rgba(216,100,92,.1); }
+  .casc-head .pat.acting.bull { border-color: rgba(58,70,184,.6); color: var(--up); background: rgba(58,70,184,.1); }
+  .casc-head .pat.acting.bear { border-color: rgba(20,22,28,.6); color: var(--down); background: rgba(20,22,28,.1); }
   .casc-head .rd { margin-left: auto; display: flex; gap: 8px; font-size: 10.5px; color: var(--dim);
                    font-weight: 700; letter-spacing: .3px; flex: none; }
   .casc-head .rd i { font-style: normal; color: var(--text); }
   /* narrow panel (5m/10m end of the cone): tighter header, short reads */
   .casc-tools .dpal { display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: 4px; }
   .casc-tools .dpal button { all: unset; box-sizing: border-box; width: 18px; height: 18px; border-radius: 50%; cursor: pointer; flex: none; padding: 0 !important;
-                             font-size: 10px; font-weight: 800; line-height: 18px; text-align: center; color: #aab4c5; background: #1b3942; }
+                             font-size: 10px; font-weight: 800; line-height: 18px; text-align: center; color: #3d3d40; background: #7b7c7f; }
   .casc-tools .dpal button:hover { transform: scale(1.15); }
-  .casc-tools .dpal button:focus-visible, .casc-tools .dpal button.on { box-shadow: 0 0 0 2px #081317, 0 0 0 4px #e8edf5 !important; }
+  .casc-tools .dpal button:focus-visible, .casc-tools .dpal button.on { box-shadow: 0 0 0 2px #949494, 0 0 0 4px #415d8a !important; }
   @media (max-width: 1700px) { .casc-tools > span:not(.tsep) { display: none; } }   /* the hint gives way to the palette */
-  .l1chb { display: inline-flex; gap: 5px; flex: none; }
+  .l1chb { display: flex; flex-wrap: wrap; gap: 5px; flex: 0 1 auto; min-width: 0; }   /* wraps: 12 buttons since the ADX ZONE / candles options */
   .l1chb button { font-family: inherit; font-weight: 800; font-size: 10.5px; line-height: 1; letter-spacing: .4px; padding: 5px 8px; border-radius: 6px; cursor: pointer;
                   white-space: nowrap; color: var(--c); background: transparent; border: 1px solid color-mix(in srgb, var(--c) 50%, transparent); }
   .l1chb button:hover { background: color-mix(in srgb, var(--c) 18%, transparent); }
-  .l1chb button.on { background: color-mix(in srgb, var(--c) 26%, transparent); border-color: var(--c); color: #e8ebef; }
+  .l1chb button.on { background: color-mix(in srgb, var(--c) 26%, transparent); border-color: var(--c); color: #0e0e11; }
   .casc-head.narrow { gap: 6px; padding: 6px 8px; }
   .casc-head.narrow .cd { padding: 1px 6px; font-size: 12px; }
   .casc-head.narrow .rd { gap: 6px; font-size: 10px; }
   .casc-head .rd i.up { color: var(--up); } .casc-head .rd i.down { color: var(--down); }
   /* per-panel hover: legend chip, vertical hairline, price tag */
   .cl { position: absolute; top: 40px; left: 8px; font-size: 11.5px; color: var(--muted);
-        pointer-events: none; background: rgba(12,12,13,.7); backdrop-filter: blur(3px);
-        padding: 3px 9px; border-radius: 6px; border: 1px solid rgba(39,50,74,.8);
+        pointer-events: none; background: rgba(0,0,0,.035); backdrop-filter: blur(3px);
+        padding: 3px 9px; border-radius: 6px; border: 1px solid rgba(158,158,160,.8);
         white-space: nowrap; display: none; max-width: calc(100% - 16px); overflow: hidden;
         text-overflow: ellipsis; z-index: 2; }
   .cl b { color: var(--text); }
-  .cx { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed #758696;
+  .cx { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed #6a6a6d;
         opacity: .6; pointer-events: none; display: none; }
-  .cpx { position: absolute; right: 0; transform: translateY(-50%); background: #1f2735;
-         border: 1px solid #2c3850; color: #dde4f0; font-size: 11px; font-weight: 700;
+  .cpx { position: absolute; right: 0; transform: translateY(-50%); background: #7d7d80;
+         border: 1px solid #2c3850; color: #425c89; font-size: 11px; font-weight: 700;
          padding: 2px 6px; border-radius: 4px; pointer-events: none; display: none; z-index: 2; }
   /* user-drawn rectangles (2026-11-29): tool chips in the empty space
      above the 5m panel (the cone leaves the top-left corner free); moved
@@ -2028,12 +2057,12 @@ PAGE = r"""<!doctype html>
   .casc-tools { position: static; margin-left: 6px; z-index: 4; display: flex; gap: 6px;
                 align-items: center; font-size: 11.5px; color: var(--dim); flex-wrap: wrap; }
   .casc-tools button { font: inherit; font-size: 13px; font-weight: 800; letter-spacing: .5px; cursor: pointer;
-                       color: #bfe7e1; background: rgba(39,196,180,.12); border: 1px solid rgba(39,196,180,.5);
-                       padding: 6px 14px; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.35); }
-  .casc-tools button:hover { background: rgba(39,196,180,.25); }
-  .casc-tools button.on { color: #fff; background: #27c4b4; border-color: #27c4b4; box-shadow: 0 0 0 3px rgba(39,196,180,.25); }
+                       color: #22252d; background: rgba(58,70,184,.12); border: 1px solid rgba(58,70,184,.5);
+                       padding: 6px 14px; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,0.105); }
+  .casc-tools button:hover { background: rgba(58,70,184,.25); }
+  .casc-tools button.on { color: #fff; background: #3a46b8; border-color: #3a46b8; box-shadow: 0 0 0 3px rgba(58,70,184,.25); }
   .casc-tools button.clr { color: var(--muted); background: transparent; border-color: var(--border-2); }
-  .casc-tools button.clr:hover { color: var(--down); border-color: rgba(216,100,92,.6); }
+  .casc-tools button.clr:hover { color: var(--down); border-color: rgba(20,22,28,.6); }
   .casc-tools button.clr i { font-style: normal; color: var(--text); }
   #ring.rmode .casc-cell { cursor: crosshair; }
   .casc-cell svg .yaxis { cursor: ns-resize; }
@@ -2042,12 +2071,12 @@ PAGE = r"""<!doctype html>
   .casc-zoom { position: absolute; left: 6px; bottom: 5px; z-index: 4; display: flex; gap: 3px; opacity: .55; }
   .casc-cell:hover .casc-zoom { opacity: 1; }
   .casc-zoom b { width: 20px; height: 18px; display: flex; align-items: center; justify-content: center; border-radius: 5px; cursor: pointer;
-                 font-size: 13px; color: #bfe7e1; background: rgba(16,21,31,.92); border: 1px solid var(--border-2); }
-  .casc-zoom b:hover { background: rgba(39,196,180,.3); color: #fff; }
+                 font-size: 13px; color: #22252d; background: rgba(158,158,160,.92); border: 1px solid var(--border-2); }
+  .casc-zoom b:hover { background: rgba(58,70,184,.3); color: #fff; }
 
   /* drawing toolbar (2026-12-06) */
   .casc-tools button.tool { padding: 4px 8px; min-width: 30px; font-size: 12px; }
-  .casc-tools button.tool.on { color: #fff; background: #27c4b4; border-color: #27c4b4; }
+  .casc-tools button.tool.on { color: #fff; background: #3a46b8; border-color: #3a46b8; }
   .casc-tools button.undo { color: var(--muted); background: transparent; border-color: var(--border-2); padding: 4px 8px; }
   .casc-tools button.undo:disabled { opacity: .35; cursor: default; }
   .casc-tools .tsep { width: 1px; height: 18px; background: var(--border-2); margin: 0 2px; }
@@ -2057,39 +2086,39 @@ PAGE = r"""<!doctype html>
   .casc-wiz { position: relative; z-index: 5; min-width: 0; flex: 1; display: flex; }
   .casc-wiz .wiz-body { position: absolute; left: 0; top: calc(100% + 6px); width: min(470px, calc(100vw - 40px)); }
   .wiz-head { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 11.5px; font-weight: 700;
-              color: var(--text); background: rgba(16,21,31,.94); border: 1px solid var(--border-2); border-radius: 8px;
-              padding: 5px 11px; box-shadow: 0 4px 14px rgba(0,0,0,.35); max-width: 100%; white-space: nowrap;
+              color: var(--text); background: rgba(158,158,160,.94); border: 1px solid var(--border-2); border-radius: 8px;
+              padding: 5px 11px; box-shadow: 0 4px 14px rgba(0,0,0,0.105); max-width: 100%; white-space: nowrap;
               overflow: hidden; text-overflow: ellipsis; user-select: none; }
-  .wiz-head b { font-size: 10px; letter-spacing: 1.3px; color: #5fe6d6; font-weight: 800; }
-  .wiz-head:hover { border-color: rgba(227,195,90,.6); }
+  .wiz-head b { font-size: 10px; letter-spacing: 1.3px; color: #2a3594; font-weight: 800; }
+  .wiz-head:hover { border-color: rgba(168,128,10,.6); }
   .wiz-head .dim { color: var(--dim); font-weight: 600; }
-  .wiz-body { margin-top: 6px; background: #0e2026; border: 1px solid var(--border-2); border-radius: 10px;
-              box-shadow: 0 14px 40px rgba(0,0,0,.6); font-size: 12px; padding: 10px 13px 11px; max-height: 62vh; overflow: auto; }
+  .wiz-body { margin-top: 6px; background: #9c9c9d; border: 1px solid var(--border-2); border-radius: 10px;
+              box-shadow: 0 14px 40px rgba(0,0,0,0.18); font-size: 12px; padding: 10px 13px 11px; max-height: 62vh; overflow: auto; }
   .wiz-body[hidden] { display: none; }
   .wiz-sec { font-size: 9.5px; letter-spacing: 1.3px; font-weight: 800; color: var(--dim); margin: 9px 0 4px; }
   .wiz-sec:first-child { margin-top: 0; }
   .wiz-row { display: grid; grid-template-columns: 36px 1fr auto; gap: 8px; align-items: center;
-             padding: 4px 0; border-top: 1px solid rgba(38,37,41,.7); }
-  .wiz-row .tf { font-weight: 800; color: #bfe7e1; }
+             padding: 4px 0; border-top: 1px solid rgba(158,158,160,.7); }
+  .wiz-row .tf { font-weight: 800; color: #22252d; }
   .wiz-row .adx { font-weight: 800; white-space: nowrap; }
   .wiz-row .dir { font-weight: 700; white-space: nowrap; }
   .wiz-row .why { color: var(--muted); font-size: 11.5px; }
   .wiz-tag { font-size: 10px; font-weight: 800; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--border-2);
              color: var(--muted); display: inline-block; white-space: nowrap; }
-  .wiz-tag.with { color: var(--up); border-color: rgba(79,165,139,.6); background: rgba(79,165,139,.1); }
-  .wiz-tag.against { color: var(--down); border-color: rgba(216,100,92,.6); background: rgba(216,100,92,.1); }
-  .wiz-tag.none { color: #ffd24a; border-color: rgba(43,217,197,.5); background: rgba(43,217,197,.08); }
+  .wiz-tag.with { color: var(--up); border-color: rgba(58,70,184,.6); background: rgba(58,70,184,.1); }
+  .wiz-tag.against { color: var(--down); border-color: rgba(20,22,28,.6); background: rgba(20,22,28,.1); }
+  .wiz-tag.none { color: #7d5a00; border-color: rgba(58,70,184,.5); background: rgba(58,70,184,.08); }
   .wiz-text { color: var(--muted); line-height: 1.55; }
   .wiz-text b { color: var(--text); }
   .wiz-text p { margin: 0 0 6px; }
-  .wiz-note { color: var(--dim); font-size: 10.5px; margin-top: 8px; border-top: 1px solid rgba(38,37,41,.7); padding-top: 6px; }
+  .wiz-note { color: var(--dim); font-size: 10.5px; margin-top: 8px; border-top: 1px solid rgba(158,158,160,.7); padding-top: 6px; }
   .bull { color: var(--up); } .bear { color: var(--down); }
   @keyframes cascfade { from { opacity: .35; } to { opacity: 1; } }
   @media (max-width: 1100px) {  .casc-cell { flex-basis: 50%; } }
 
   /* TradingView-style crosshair */
 
-  .hint { color: #2c4a50; font-size: 10.5px; margin: -4px 2px 12px; letter-spacing: .2px; }
+  .hint { color: #5a5d64; font-size: 10.5px; margin: -4px 2px 12px; letter-spacing: .2px; }
 </style>
 </head>
 <body>
@@ -2097,6 +2126,7 @@ PAGE = r"""<!doctype html>
   <h1>TV<span>3</span></h1>
   <div class="cash" id="timer"></div>
   <div class="cash" id="cash">loading markets…</div>
+  <button id="themebtn" title="switch between the gray theme and the dark theme (remembered)" onclick="document.cookie='tv3theme='+(document.cookie.indexOf('tv3theme=gray')>=0?'dark':'gray')+';path=/;max-age=31536000';location.reload()">◐ THEME</button>
 </div>
 <div id="shell">
 <div id="main">
@@ -2126,11 +2156,11 @@ const ADX_LOWER_H = 120, ADX_LEVEL_JS = 20;   // smart_app_2's PAR_LOWER_H / ADX
    = red, so both bull states draw green and both bear states red. The
    same colors paint the price candles ("Bar Color" on). MidLine gray,
    signal line yellow (TradingView's color.yellow), ImpulseHisto off. */
-const IMACD_COL = { lime: '#4caf50', green: '#4caf50', red: '#f23645', orange: '#f23645' };
+const IMACD_COL = { lime: '#418a44', green: '#418a44', red: '#b61522', orange: '#b61522' };
 // Measured from the user's style-sheet screenshot (2026-11-29): MidLine
-// #a9a9aa, signal #ffeb3b, histogram swatches = the same green/red at
-// ~60% opacity over the dark panel (#347538 / #a12631 on #131313).
-const IMACD_MID = '#a9a9aa', IMACD_SIG = '#ffeb3b';
+// #6f7177, signal #7a6300, histogram swatches = the same green/red at
+// ~60% opacity over the dark panel (#347538 / #a12631 on #949497).
+const IMACD_MID = '#6f7177', IMACD_SIG = '#7a6300';
 const imacdColor = (im, i) => (im && im.color && im.color[i] && IMACD_COL[im.color[i]]) || null;
 const SRC_LABEL = { onetrading: 'Revolut X Futures contract (One Trading)', binance: 'Binance spot (fallback)', revx: 'Revolut X spot (fallback)' };
 let assets = [], curTicker = null;
@@ -2255,7 +2285,7 @@ function timeText(t, withDate) {
    R/S price tag on the axis strip instead. The activity profile (bars at
    the window start) stays but slim -- at most 7% of the pane / 48px --
    so it never eats into the candles. oi/ni may be fractional. */
-const MP_RES = '#bb8ced', MP_SUP = '#1fb3a0', MP_MID = '#7d879a', MP_ACT = '#6f8fc0';
+const MP_RES = '#26282e', MP_SUP = '#26282e', MP_MID = '#5e6168', MP_ACT = '#5a68aa';
 function mpOverlaySvg(mp, oi, ni, slopeScale, g, y, lvl) {
   const big = lvl === 2, bold = !!lvl;
   const x0 = g.x(oi), x1 = g.x(ni);
@@ -2264,10 +2294,10 @@ function mpOverlaySvg(mp, oi, ni, slopeScale, g, y, lvl) {
   const at = (a, b, x) => a + (b - a) * (x - x0) / (x1 - x0);
   const ch = mp.channel;
   const rising = ch.regression_end > ch.regression_start;
-  const tint = rising ? '79,174,151' : '212,127,114';
+  const tint = rising ? '58,70,184' : '20,22,28';
   let out = `<polygon points="${x0},${y(ch.upper_start)} ${xR},${y(at(ch.upper_start, ch.upper_end, xR))} ` +
             `${xR},${y(at(ch.lower_start, ch.lower_end, xR))} ${x0},${y(ch.lower_start)}" ` +
-            `fill="rgba(${tint},0.1)"/>`;
+            `fill="rgba(${tint},${rising ? 0.06 : 0.035})"/>`;
   const line = (a, b, col, w, dash, op) =>
     `<line x1="${x0}" y1="${y(a)}" x2="${xR}" y2="${y(at(a, b, xR))}" stroke="${col}"` +
     ` stroke-width="${w}"${dash ? ` stroke-dasharray="${dash}"` : ''} opacity="${op}" stroke-linecap="round"/>`;
@@ -2327,7 +2357,7 @@ function mpAxisTagsSvg(mp, g, y, fs, padR, PH, padT, padB) {
   }
   return tags.map(t =>
     `<rect x="${g.xEnd + 1}" y="${(t.yy - th / 2).toFixed(1)}" width="${padR - 2}" height="${th}" rx="2" fill="${t.col}" opacity="0.92"/>` +
-    `<text x="${g.xEnd + 4}" y="${(t.yy + 3.2 * fs).toFixed(1)}" font-size="${(8.5 * fs).toFixed(1)}" font-weight="800" fill="#081317">${t.k} ${fmtTag(t.v)}</text>`
+    `<text x="${g.xEnd + 4}" y="${(t.yy + 3.2 * fs).toFixed(1)}" font-size="${(8.5 * fs).toFixed(1)}" font-weight="800" fill="#ffffff">${t.k} ${fmtTag(t.v)}</text>`
   ).join('');
 }
 
@@ -2338,14 +2368,14 @@ function mpAxisTagsSvg(mp, g, y, fs, padR, PH, padT, padB) {
    like a terminal, not a toy (user, 2026-11-26). */
 const _muteCache = {};
 function muteCol(col) {
-  if (!col) return '#8fb0b4';
+  if (!col) return '#2c2f36';
   if (_muteCache[col]) return _muteCache[col];
   const m = col.match(/rgb\((\d+),(\d+),(\d+)\)/);
   if (!m) return col;
   const t = 0.45;
-  const r = Math.round(+m[1] * (1 - t) + 139 * t);
-  const g2 = Math.round(+m[2] * (1 - t) + 149 * t);
-  const b2 = Math.round(+m[3] * (1 - t) + 167 * t);
+  const r = Math.round(+m[1] * 0.62 * (1 - t) + 70 * t);
+  const g2 = Math.round(+m[2] * 0.62 * (1 - t) + 60 * t);
+  const b2 = Math.round(+m[3] * 0.62 * (1 - t) + 95 * t);
   return (_muteCache[col] = `rgb(${r},${g2},${b2})`);
 }
 
@@ -2404,8 +2434,8 @@ function candlesSvg(candles, g, y, bw, barCol, ww, glowId) {
       }
     }
     const lit = strong || live;
-    const col = painted || (lit ? (up ? '#52f2dc' : '#c08bff') : up ? '#23d6be' : '#a763f0');
-    const rim = painted ? col : lit ? col : (up ? '#16907f' : '#6b3cb8');
+    const col = painted || (lit ? (up ? '#2438ff' : '#000000') : up ? '#3a46b8' : '#14161c');
+    const rim = col;
     const top = y(Math.max(k.o,k.c)), bot = y(Math.min(k.o,k.c));
     const bwI = Math.max(1, Math.round(bw)), xL = Math.round(xx - bwI / 2), xW = xL + Math.max(1, bwI) / 2;
     const yT = Math.round(top), h = Math.max(1, Math.round(bot) - yT);
@@ -2442,7 +2472,7 @@ function hydratePattern(p) {
 function drawPatternOverlay(x, y, candles, pattern) {
   if (!pattern) return '';
   const n = candles.length;
-  const color = pattern.bias === 'bull' ? '#23d6be' : '#a763f0';
+  const color = pattern.bias === 'bull' ? '#3a46b8' : '#14161c';
   let s = `<g class="pattern-overlay">`;
   if (pattern.type === 'lines' || pattern.type === 'flag') {
     const i0 = pattern.type === 'flag' ? pattern.poleEnd : pattern.fromIndex;
@@ -2481,7 +2511,7 @@ function livePatternSvg(lp, win, g, y, xOf, scale, H, pT, pB) {
   if (!lp || !lp.pattern || win.length < 2) return '';
   const acting = lp.status === 'acting';
   const bull = lp.pattern.bias === 'bull';
-  const col = acting ? (bull ? '#23d6be' : '#a763f0') : '#2bd9c5';
+  const col = acting ? (bull ? '#3a46b8' : '#14161c') : '#4a57c9';
   const bx = xOf(0) - g.barW * scale / 2;
   const bw = Math.max(2, xOf(win.length - 1) + g.barW * scale / 2 - bx);
   const top = pT || 0, ph = H - top - (pB || 0);
@@ -2489,7 +2519,7 @@ function livePatternSvg(lp, win, g, y, xOf, scale, H, pT, pB) {
   let s = `<rect x="${bx}" y="${top}" width="${bw}" height="${ph}" fill="${col}" fill-opacity="0.06"/>` +
     `<line x1="${bx}" y1="${top}" x2="${bx}" y2="${top + ph}" stroke="${col}" stroke-dasharray="2,3" opacity="0.6"/>` +
     `<text x="${bx + 4}" y="${top + ph - 5}" font-size="${fsz.toFixed(1)}" font-weight="700" fill="${col}" ` +
-    `stroke="#081317" stroke-width="2.5" paint-order="stroke">${esc(lp.pattern.name)} ${bull ? '▲' : '▼'}</text>`;
+    `stroke="#949494" stroke-width="2.5" paint-order="stroke">${esc(lp.pattern.name)} ${bull ? '▲' : '▼'}</text>`;
   s += drawPatternOverlay(xOf, y, win, hydratePattern(lp.pattern));
   s += `<line x1="${bx}" y1="${y(lp.trigger)}" x2="${g.xEnd}" y2="${y(lp.trigger)}" stroke="${col}" ` +
        `stroke-width="1" stroke-dasharray="5,3" opacity="0.7"/>`;
@@ -2528,15 +2558,15 @@ const l2On = () => ringLayer === 'L2';
    finer candles; one header button overlays the finer tf's OWN channel
    (computed on the candles shown) in that tf's LINK_COL colour -- 15M CH on
    the 1H panel, 1H CH on the 4H panel. State in localStorage tv3Hyb. */
-const HYB = { '4h': { hi: '4H', lo: '1H', loKey: '1h', col: '#8fa7c4' }, '1h': { hi: '1H', lo: '15M', loKey: '15m', col: '#8fc3d4' },
-              '30m': { hi: '30M', lo: '10M', loKey: '10m', col: '#86a8dc' }, '15m': { hi: '15M', lo: '5M', loKey: '5m', col: '#9ab0c9' } };   // L1 pair (2026-12-12)
-const SR_LO_COL = '#7e9cc9';
+const HYB = { '4h': { hi: '4H', lo: '1H', loKey: '1h', col: '#496382' }, '1h': { hi: '1H', lo: '15M', loKey: '15m', col: '#3d7a8e' },
+              '30m': { hi: '30M', lo: '10M', loKey: '10m', col: '#335b98' }, '15m': { hi: '15M', lo: '5M', loKey: '5m', col: '#4a6481' } };   // L1 pair (2026-12-12)
+const SR_LO_COL = '#405e8b';
 /* GOLD S/R (user, 2026-12-12: "coloured in gold if between the different
    graphs they are equal"): a level that BOTH panels of the current layer
    show -- its zone overlaps a zone drawn on the other panel (15M<->30M on
    L1, 1H<->4H on L2). Only levels whose set is switched ON over there
    count, so the gold always means "you can see it on both charts". */
-const SR_GOLD = '#ffd24a';
+const SR_GOLD = '#7d5a00';
 function srOtherZones(tf) {
   const pair = ringTfs().filter(t => HYB[t]), other = pair.find(t => t !== tf);
   if (!other || !cascadePayload) return null;
@@ -2558,24 +2588,172 @@ const srMatch = zs => z => {
   if (!zs) return false;
   const m = (z.up + z.dn) / 2;
   return zs.some(o => z.up >= o.dn && o.up >= z.dn && Math.abs((o.up + o.dn) / 2 - m) / m <= 0.0025);
-};      // the finer tf's S/R (was bright purple #c084fc)
+};      // the finer tf's S/R (was bright purple #650ebd)
+/* CHANNEL PICKER + ORDER BLOCKS (user, 2026-12-22: "the channels on 15 min,
+   30 min, 1 h and 4 h to be placed as buttons options to choose if i want
+   to be shown" + "some order block ... apply automatically").
+   CH buttons: every hybrid panel carries 15M / 30M / 1H / 4H CH. The panel's
+   OWN timeframe is the main channel (profile, R/S tags, fitted to the price
+   scale) and starts ON; any other one is that timeframe's own channel from
+   the payload, re-plotted on this panel's time axis in its LINK colour. A
+   SMALLER timeframe's channel is fitted to the scale, a BIGGER one is
+   clipped (edge tags "4H R ▴ / S ▾") so it never squeezes the candles.
+   ORDER BLOCKS (obZones): computed here on the candles the panel shows,
+   closed bars only. Swings = 5-bar pivots. A close above the last swing
+   high is a bullish break: the block is the lowest-low candle between that
+   swing and the break (bearish = mirror, highest-high candle). The box is
+   OB_LEN candles long and is removed once price trades through its far
+   edge; the 4 newest live blocks per side are drawn. Display only, never an order. */
+const CH_TFS = ['15m', '30m', '1h', '4h'], CH_SEC = { '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400 };
+const OB_PIVOT = 5, OB_KEEP = 4, OB_LOOKBACK = 800, OB_LEN = 60, OB_BULL = '#5563e6', OB_BEAR = '#2c2f36';   // flat blue / gray boxes, as on the user's reference chart
+function hybChLines(tf, c, g) {
+  if (!HYB[tf] || !cascadePayload) return [];
+  const st = hybSt(tf), X = t => g.x(rectIdxAt(c, t, BAR_SEC[tf])) - g.barW / 2;
+  return CH_TFS.filter(x => x !== tf && st.ch[x]).map(x => {
+    const b = cascadePayload.timeframes[x], mp = b && b.market_profile, ch = mp && mp.channel;
+    if (!ch || mp.t_oldest == null || mp.t_newest == null) return null;
+    const half = CH_SEC[x] / 2, xa = X(mp.t_oldest + half), xb = X(mp.t_newest + half);
+    if (!(xb > xa)) return null;
+    const at = (p, q, px) => p + (q - p) * (px - xa) / (xb - xa);
+    const x0 = Math.max(4, xa), x1 = g.xEnd;
+    if (x1 <= x0) return null;
+    return { tf: x, x0, x1, nofit: CH_SEC[x] > CH_SEC[tf], u0: at(ch.upper_start, ch.upper_end, x0), u1: at(ch.upper_start, ch.upper_end, x1),
+             d0: at(ch.lower_start, ch.lower_end, x0), d1: at(ch.lower_start, ch.lower_end, x1) };
+  }).filter(Boolean);
+}
+/* ADX ZONES (user, 2026-12-27: "a rectangle area when the adx yellow line
+   is just crossing or above the 20 line and if impulse macd green line is
+   above the yellow line make the rectangle a light green ... red line of
+   impulse macd is below the yellow line ... a light red", on every panel
+   "to see the comparison between different time zones").
+   Per bar, on the panel's OWN indicators (the 15M panel = 15m ADX / IMACD):
+     green = ADX >= 20 and the Impulse MACD line is GREEN and above its signal
+             and DI- (the red ADX-strip line) is NOT above the ADX line
+     red   = ADX >= 20 and the Impulse MACD line is RED and below its signal
+             and DI+ (the green ADX-strip line) is NOT above the ADX line
+   Consecutive bars in one state form one rectangle, from the first bar to
+   the last, as tall as the price range traded inside it. Display only.
+   BIG CANDLES (same request: "on 15 min time frame to see 30 min candles
+   and on 30 min time frame ... 1 h candles"): an optional overlay of the
+   next timeframe's candles, built from the candles the panel shows (UTC
+   buckets) and drawn INSTEAD of them as normal solid candles (user, same
+   day: "i want to see only them, not the candles behind"); the time axis
+   and the indicators stay exactly where they are. */
+const ZONE_G = '#16925a', ZONE_R = '#cf3a35';
+const BIG_CANDLES = { '15m': { sec: 1800, lbl: '30M' }, '30m': { sec: 3600, lbl: '1H' } };
+function adxZoneSvg(b, c, g, y) {
+  const a = b.adx, im = b.imacd;
+  if (!a || !a.adx || !im || !im.md || !im.sb) return '';
+  const n = c.length, st = i => {
+    const v = a.adx[i], md = im.md[i], sb = im.sb[i], col = im.color && im.color[i];
+    if (v == null || md == null || sb == null || v < ADX_LEVEL_JS) return 0;
+    // the ADX strip must agree (user, 2026-12-27, with a 15M screenshot: a green
+    // zone was drawn while "the red line of the adx indicator is above the
+    // yellow one" -> "there must be no zone at all"): no green zone while DI-
+    // (red) is above the ADX line, and, mirrored, no red zone while DI+ (green) is
+    const dm = a.di_minus && a.di_minus[i], dp = a.di_plus && a.di_plus[i];
+    if (md > sb && (col === 'lime' || col === 'green')) return dm != null && dm > v ? 0 : 1;
+    if (md < sb && (col === 'red' || col === 'orange')) return dp != null && dp > v ? 0 : -1;
+    return 0;
+  };
+  let out = '', i = 0;
+  while (i < n) {
+    const s0 = st(i);
+    if (!s0) { i++; continue; }
+    let j = i, hi = c[i].h, lo = c[i].l;
+    while (j + 1 < n && st(j + 1) === s0) { j++; if (c[j].h > hi) hi = c[j].h; if (c[j].l < lo) lo = c[j].l; }
+    if (j >= g.first && i <= g.last) {
+      const x0 = Math.max(4, g.x(i) - g.barW / 2), x1 = Math.min(g.xEnd, g.x(j) + g.barW / 2), col = s0 > 0 ? ZONE_G : ZONE_R;
+      if (x1 - x0 >= 1) out += `<rect x="${x0.toFixed(1)}" y="${y(hi).toFixed(1)}" width="${(x1 - x0).toFixed(1)}" height="${Math.max(2, y(lo) - y(hi)).toFixed(1)}" fill="${col}" fill-opacity=".2" stroke="${col}" stroke-opacity=".55" stroke-width="1"/>`;
+    }
+    i = j + 1;
+  }
+  return out ? `<g pointer-events="none">${out}</g>` : '';
+}
+function bigCandleSvg(tf, c, g, y) {
+  const spec = BIG_CANDLES[tf]; if (!spec || c.length < 3) return '';
+  const per = spec.sec / BAR_SEC[tf];
+  let out = '';
+  htfGroups(c, spec.sec).forEach((q, k) => {
+    if (k === 0 && c[0].t % spec.sec) return;                 // the first bucket is cut off by the window
+    if (q.i0 + per - 1 < g.first || q.i0 > g.last) return;
+    const o = c[q.i0].o, cl = c[q.i1].c, up = cl >= o, col = up ? '#3a46b8' : '#14161c';
+    const x0 = g.x(q.i0) - g.barW / 2 + 1, x1 = g.x(q.i0 + per - 1) + g.barW / 2 - 1, xm = ((x0 + x1) / 2).toFixed(1);
+    const yt = y(Math.max(o, cl)), yb = y(Math.min(o, cl));
+    const w = Math.max(1, (x1 - x0) * 0.8), xb = (x0 + x1) / 2 - w / 2;     // same body-to-slot ratio as the normal candles
+    out += `<line x1="${xm}" y1="${y(q.hi).toFixed(1)}" x2="${xm}" y2="${y(q.lo).toFixed(1)}" stroke="${col}" stroke-width="${w >= 8 ? 2 : 1}"/>` +
+           `<rect x="${xb.toFixed(1)}" y="${yt.toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(1.5, yb - yt).toFixed(1)}" fill="${col}"/>`;
+  });
+  return out ? `<g pointer-events="none">${out}</g>` : '';
+}
+const obCache = {};
+function obZones(tf, c) {
+  const n = c.length - 1;                       // closed bars only: the forming bar never makes or breaks a block
+  if (n < OB_PIVOT * 4) return [];
+  const key = c[0].t + ':' + c[n].t + ':' + n, hit = obCache[tf];
+  if (hit && hit.key === key) return hit.z;
+  const L = OB_PIVOT, zs = [];
+  let sh = null, sl = null;
+  for (let i = Math.max(2 * L, n - OB_LOOKBACK); i < n; i++) {
+    const p = i - L;
+    let isH = true, isL = true;
+    for (let k = p - L; k <= p + L && (isH || isL); k++) {
+      if (k === p) continue;
+      if (c[k].h >= c[p].h) isH = false;
+      if (c[k].l <= c[p].l) isL = false;
+    }
+    if (isH) sh = { i: p, p: c[p].h };
+    if (isL) sl = { i: p, p: c[p].l };
+    const k = c[i];
+    for (const z of zs) if (!z.dead && (z.bull ? k.l < z.lo : k.h > z.hi)) z.dead = true;
+    if (sh && k.c > sh.p) {
+      let m = sh.i; for (let j = sh.i + 1; j < i; j++) if (c[j].l < c[m].l) m = j;
+      zs.push({ bull: true, i: m, hi: c[m].h, lo: c[m].l }); sh = null;
+    }
+    if (sl && k.c < sl.p) {
+      let m = sl.i; for (let j = sl.i + 1; j < i; j++) if (c[j].h > c[m].h) m = j;
+      zs.push({ bull: false, i: m, hi: c[m].h, lo: c[m].l }); sl = null;
+    }
+  }
+  const live = zs.filter(z => !z.dead);
+  const z = live.filter(q => q.bull).slice(-OB_KEEP).concat(live.filter(q => !q.bull).slice(-OB_KEEP));
+  obCache[tf] = { key, z };
+  return z;
+}
+function obSvg(tf, c, g, y, fs) {
+  let out = '';
+  obZones(tf, c).forEach(z => {
+    // a box is OB_LEN candles long (user, 2026-12-22: "make the boxes stop after a set number of candles")
+    const x0 = Math.max(4, g.x(z.i) - g.barW / 2), x1 = Math.min(g.xEnd, g.x(z.i + OB_LEN) + g.barW / 2);
+    if (x1 - x0 < 2) return;
+    const col = z.bull ? OB_BULL : OB_BEAR, yt = y(z.hi), h = Math.max(2, y(z.lo) - yt);
+    out += `<rect x="${x0.toFixed(1)}" y="${yt.toFixed(1)}" width="${(x1 - x0).toFixed(1)}" height="${h.toFixed(1)}" fill="${col}" fill-opacity="${z.bull ? '.34' : '.24'}"/>`;
+  });
+  return out ? `<g pointer-events="none">${out}</g>` : '';
+}
 const hyb = {};
 try { Object.assign(hyb, JSON.parse(localStorage.getItem('tv3Hyb') || '{}')); } catch (e) {}
 const hybSt = tf => { const st = hyb[tf] || (hyb[tf] = { lo: false });
-  if (st.srHi == null) st.srHi = true; if (st.srLo == null) st.srLo = true; if (st.prsi == null) st.prsi = true; if (st.box == null) st.box = true; return st; };
+  if (st.srHi == null) st.srHi = true; if (st.srLo == null) st.srLo = true; if (st.prsi == null) st.prsi = true; if (st.box == null) st.box = true; if (st.ob == null) st.ob = true; if (st.zone == null) st.zone = true;
+  if (!st.ch) { st.ch = {}; st.ch[tf] = true; if (st.lo && HYB[tf] && CH_TFS.includes(HYB[tf].loKey)) st.ch[HYB[tf].loKey] = true; }
+  return st; };
 const hybLabel = tf => HYB[tf] ? `${HYB[tf].hi} INDICATORS · ${HYB[tf].lo} CANDLES` : tf.toUpperCase();
 function hybBlock(tf, b) {
-  if (!b || !HYB[tf] || !b.own || !hybSt(tf).lo) return b;
+  if (!b || !HYB[tf] || !b.own || !hybSt(tf).lo || CH_TFS.includes(HYB[tf].loKey)) return b;
   return Object.assign({}, b, { hyb_overlay: b.own.market_profile });
 }
 const hybBtns = tf => { if (!HYB[tf]) return ''; const h = HYB[tf], st = hybSt(tf);
   const btn = (k, col, txt, tip) => `<button type="button" data-hyb="${k}" class="${st[k] ? 'on' : ''}" style="--c:${col}" title="${tip}">${txt}</button>`;
   return `<span class="l1chb">` +
-    btn('lo', h.col, `${h.lo} CH`, `show / hide the ${h.lo} channel (computed on these ${h.lo} candles) over the ${h.hi} channel`) +
-    btn('srHi', '#8d96a6', `${h.hi} S/R`, `show / hide the ${h.hi} support / resistance lines (red above price, green below)`) +
+    (CH_TFS.includes(h.loKey) ? '' : btn('lo', h.col, `${h.lo} CH`, `show / hide the ${h.lo} channel (computed on these ${h.lo} candles) over the ${h.hi} channel`)) +
+    CH_TFS.map(x => `<button type="button" data-hyb="ch:${x}" class="${st.ch[x] ? 'on' : ''}" style="--c:${x === tf ? '#58585b' : LINK_COL[x]}" title="show / hide the ${x.toUpperCase()} channel on this chart${x === tf ? ' (this panel\'s main channel)' : ''}">${x.toUpperCase()} CH</button>`).join('') +
+    btn('srHi', '#58585b', `${h.hi} S/R`, `show / hide the ${h.hi} support / resistance lines (red above price, green below)`) +
     btn('srLo', SR_LO_COL, `${h.lo} S/R`, `show / hide the ${h.lo} support / resistance lines (computed on these ${h.lo} candles)`) +
     btn('prsi', PRSI_UP, `P-RSI`, `Parabolic RSI [ChartPrime]: diamond = the SAR-on-RSI(14) flipped side (under a bar = up, over a bar = down); the bigger outlined diamond = the flip happened beyond the 30/70 band (the script's strong signal)`) +
-    btn('box', BOX_COL, `BOX`, `${h.hi} range boxes: the last ${BOX_KEEP} ${h.hi} high-low ranges over these ${h.lo} candles (the forming one dashed); a closed ${h.lo} bar crossing the last COMPLETED box's edge draws breakout entry / SL -${BOX_SL}% / TP +${BOX_TP}% lines. Display only, never an order`) + `</span>`; };
+    btn('box', BOX_COL, `BOX`, `${h.hi} range boxes: the last ${BOX_KEEP} ${h.hi} high-low ranges over these ${h.lo} candles (the forming one dashed); a closed ${h.lo} bar crossing the last COMPLETED box's edge draws breakout entry / SL -${BOX_SL}% / TP +${BOX_TP}% lines. Display only, never an order`) +
+    btn('ob', OB_BULL, `OB`, `order blocks, found automatically on these ${h.lo} candles: blue = bullish (demand), dark = bearish (supply). The candle a structure break started from; the box is ${OB_LEN} candles long and disappears once price trades through it. Display only, never an order`) +
+    btn('zone', ZONE_G, `ADX ZONE`, `rectangles over the stretches where the ${h.hi} ADX (yellow) is at or above ${ADX_LEVEL_JS}: light green = the Impulse MACD line is green and above its yellow signal (and the red DI- line is not above the ADX line), light red = it is red and below the signal (and the green DI+ line is not above the ADX line). Display only`) +
+    (BIG_CANDLES[tf] ? btn('big', '#58585b', `${BIG_CANDLES[tf].lbl} CANDLES`, `show ${BIG_CANDLES[tf].lbl} candles instead of the ${h.lo} candles (click again to go back)`) : '') + `</span>`; };
 function hybChSvg(mp, g, y, fs, col, lbl) {
   const ch = mp && mp.channel; if (!ch) return '';
   const x0 = g.x(mp.oldest_index), x1 = g.x(mp.newest_index), xR = g.xEnd; if (!(x1 > x0)) return '';
@@ -2584,7 +2762,7 @@ function hybChSvg(mp, g, y, fs, col, lbl) {
   const d0 = at(ch.lower_start, ch.lower_end, xa), d1 = at(ch.lower_start, ch.lower_end, xR);
   const f = v => y(v).toFixed(1), xs = xa.toFixed(1);
   const ln = (p, q) => `<line x1="${xs}" y1="${f(p)}" x2="${xR}" y2="${f(q)}" stroke="${col}" stroke-width="2.6"/>`;
-  const tx = (v, dy) => `<text x="${xR - 5}" y="${(y(v) + dy).toFixed(1)}" text-anchor="end" font-size="${(9 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#081317" stroke-width="3" paint-order="stroke">${lbl}</text>`;
+  const tx = (v, dy) => `<text x="${xR - 5}" y="${(y(v) + dy).toFixed(1)}" text-anchor="end" font-size="${(9 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#949494" stroke-width="3" paint-order="stroke">${lbl}</text>`;
   return `<g pointer-events="none"><polygon points="${xs},${f(u0)} ${xR},${f(u1)} ${xR},${f(d1)} ${xs},${f(d0)}" fill="${col}" fill-opacity=".07"/>${ln(u0, u1)}${ln(d0, d1)}${tx(u1, -5)}${tx(d1, 10 * fs)}</g>`;
 }
 /* Parabolic RSI [ChartPrime] (user, 2026-12-12: "apply directly on the
@@ -2593,8 +2771,8 @@ function hybChSvg(mp, g, y, fs, col, lbl) {
    the SAR flipped under the RSI (up), over the bar = flipped above (down);
    the bigger outlined diamond is the script's strong signal (the flip
    happened beyond the 30/70 band). Server-side port in _prsi_series. */
-const PRSI_UP = '#EEA47F';                 // the script's own colours;
-const PRSI_DN = '#5b8fd9';                 // its dn #00539C is unreadable on this bg
+const PRSI_UP = '#ac4e1f';                 // the script's own colours;
+const PRSI_DN = '#2c5c9f';                 // its dn #00539c is unreadable on this bg
 function prsiSvg(pr, c, g, y, fs, big) {
   if (!pr) return '';
   let out = '';
@@ -2604,7 +2782,7 @@ function prsiSvg(pr, c, g, y, fs, big) {
     const yy = up ? y(c[i].l) + r + 4 : y(c[i].h) - r - 4;
     const col = up ? PRSI_UP : PRSI_DN, xs = x.toFixed(1), ys = yy.toFixed(1);
     out += `<polygon points="${xs},${(yy - r).toFixed(1)} ${(x + r).toFixed(1)},${ys} ${xs},${(yy + r).toFixed(1)} ${(x - r).toFixed(1)},${ys}" fill="${col}"` +
-      (strong ? ` stroke="#eafaf7" stroke-width="1.3"` : ` fill-opacity=".85"`) + `/>`;
+      (strong ? ` stroke="#2d9e89" stroke-width="1.3"` : ` fill-opacity=".85"`) + `/>`;
   };
   (pr.up || []).forEach(i => dia(i, true, false));
   (pr.dn || []).forEach(i => dia(i, false, false));
@@ -2623,7 +2801,7 @@ function prsiSvg(pr, c, g, y, fs, big) {
    stop where a later closed bar hit TP or SL (SL checked first when one
    bar spans both). No toast / beep (removed 2026-12-15 by user).
    DISPLAY ONLY. ── */
-const BOX_COL = '#6ea8b0', BOX_SL = 0.5, BOX_TP = 2.0, BOX_KEEP = 20;
+const BOX_COL = '#7b7d84', BOX_SL = 0.5, BOX_TP = 2.0, BOX_KEEP = 20;
 const HYB_HI_SEC = { '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400 };
 function htfGroups(c, hiSec) {
   const gs = [];
@@ -2693,8 +2871,8 @@ function htfBoxSvg(tf, c, g, y, fs, barW) {
     const xs = Math.max(0, g.x(lvl.i0) - barW / 2);
     const lv = (p, col, up) =>
       `<line x1="${xs.toFixed(1)}" y1="${y(p).toFixed(1)}" x2="${g.xEnd}" y2="${y(p).toFixed(1)}" stroke="${col}" stroke-opacity=".75" stroke-width="1.3" stroke-dasharray="2,3"/>` +
-      `<text x="${(xs + 4).toFixed(1)}" y="${(y(p) + (up ? -4 : 9.5 * fs)).toFixed(1)}" font-size="${(8.4 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#081317" stroke-width="3" paint-order="stroke">${up ? '▲' : '▼'} ${fmtPrice(p)}</text>`;
-    out += lv(lvl.hi, '#4aa8ff', true) + lv(lvl.lo, '#e08be0', false);
+      `<text x="${(xs + 4).toFixed(1)}" y="${(y(p) + (up ? -4 : 9.5 * fs)).toFixed(1)}" font-size="${(8.4 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#949494" stroke-width="3" paint-order="stroke">${up ? '▲' : '▼'} ${fmtPrice(p)}</text>`;
+    out += lv(lvl.hi, '#3a46b8', true) + lv(lvl.lo, '#14161c', false);
   }
   // READABILITY redo (user screenshot 2026-12-13, "look how badly is seen
   // what is happening": a finished long's SL HIT ran into the short's
@@ -2704,7 +2882,7 @@ function htfBoxSvg(tf, c, g, y, fs, barW) {
   // stacked at the RIGHT edge with collision dodging, TV-style.
   const pill = (xRight, yv, s, col) => {
     const w = s.length * 5.4 * fs + 8, h = 11 * fs, px = xRight - w;
-    return `<rect x="${px.toFixed(1)}" y="${(yv - h / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="#081317" fill-opacity=".92" stroke="${col}" stroke-width="1"/>` +
+    return `<rect x="${px.toFixed(1)}" y="${(yv - h / 2).toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="#949494" fill-opacity=".92" stroke="${col}" stroke-width="1"/>` +
            `<text x="${(px + w / 2).toFixed(1)}" y="${(yv + 3 * fs).toFixed(1)}" text-anchor="middle" font-size="${(8.4 * fs).toFixed(1)}" font-weight="800" fill="${col}">${s}</text>`;
   };
   const pills = [];
@@ -2715,7 +2893,7 @@ function htfBoxSvg(tf, c, g, y, fs, barW) {
     const hidden = !act && ev.hitI < c.length - 60;
     const xa = Math.max(0, g.x(ev.i)), xb = act ? g.xEnd : g.x(ev.hitI);
     if (!hidden && xb > xa) {
-      const eCol = ev.dir > 0 ? '#4aa8ff' : '#e08be0';
+      const eCol = ev.dir > 0 ? '#3a46b8' : '#14161c';
       const ln = (p, col, dash, op) => `<line x1="${xa.toFixed(1)}" y1="${y(p).toFixed(1)}" x2="${xb.toFixed(1)}" y2="${y(p).toFixed(1)}" stroke="${col}" stroke-width="1.6"${dash ? ' stroke-dasharray="5,3"' : ''}${op ? ` stroke-opacity="${op}"` : ''}/>`;
       if (act) {
         out += ln(ev.entry, eCol) + ln(ev.sl, FR_R, true) + ln(ev.tp, FR_G, true);
@@ -2813,7 +2991,7 @@ function l1ChSvg(lines, y, fs, sc) {
   return lines.map(L => {
     const col = LINK_COL[L.tf], f = v => ldf(y(v)), xa = L.x0.toFixed(1), xb = L.x1.toFixed(1), T = L.tf.toUpperCase();
     const ln = (a, b) => `<line x1="${xa}" y1="${f(a)}" x2="${xb}" y2="${f(b)}" stroke="${col}" stroke-width="2.2"/>`;
-    const tx = (txt, yy) => `<text x="${(L.x1 - 5).toFixed(1)}" y="${ldf(yy)}" text-anchor="end" font-size="${(9 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#081317" stroke-width="3" paint-order="stroke">${txt}</text>`;
+    const tx = (txt, yy) => `<text x="${(L.x1 - 5).toFixed(1)}" y="${ldf(yy)}" text-anchor="end" font-size="${(9 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#949494" stroke-width="3" paint-order="stroke">${txt}</text>`;
     const top = sc ? sc.padT : -Infinity, bot = sc ? sc.PH - sc.padB : Infinity, yu = y(L.u1), yd = y(L.d1);
     const tu = yu < top ? tx(T + ' R ▴', top + 10 * fs) : tx(T, yu - 5);
     const td = yd > bot ? tx(T + ' S ▾', bot - 4) : tx(T, yd + 10 * fs);
@@ -2905,22 +3083,22 @@ function srv2Svg(sr, g, y, lastClose, H, padL, padT, padB, big, fixedCol, goldOf
   sr.zones.forEach(z => {
     const mid = (z.up + z.dn) / 2;
     const gold = goldOf && goldOf(z);      // the other panel shows this level too
-    const col = gold ? SR_GOLD : fixedCol || (mid > lastClose ? '#b07ae0' : '#27a899');
+    const col = gold ? SR_GOLD : fixedCol || (mid > lastClose ? '#14161c' : '#3a46b8');
     const yy = y(mid).toFixed(1);
     out += `<line x1="${padL}" y1="${yy}" x2="${g.xEnd}" y2="${yy}" stroke="${col}" ` +
            `stroke-width="${gold ? 2.3 : 1.8}" stroke-dasharray="${big ? '8,6' : '6,4'}" opacity="${gold ? 1 : big ? 0.85 : 0.95}"/>`;
-    if (gold) out += `<text x="${g.xEnd - 5}" y="${(y(mid) - 4).toFixed(1)}" text-anchor="end" font-size="8.5" font-weight="800" fill="${SR_GOLD}" stroke="#081317" stroke-width="3" paint-order="stroke">BOTH</text>`;
+    if (gold) out += `<text x="${g.xEnd - 5}" y="${(y(mid) - 4).toFixed(1)}" text-anchor="end" font-size="8.5" font-weight="800" fill="${SR_GOLD}" stroke="#949494" stroke-width="3" paint-order="stroke">BOTH</text>`;
   });
   const yUp = H - padB - 2, yDn = padT + 2;
   (sr.cross_over || []).forEach(i => {
     if (i < g.first || i > g.last) return;
     const x = g.x(i);
-    out += `<path d="M ${x - 3} ${yUp} L ${x + 3} ${yUp} L ${x} ${yUp - 6} Z" fill="#4c8f7f" opacity="0.9"/>`;
+    out += `<path d="M ${x - 3} ${yUp} L ${x + 3} ${yUp} L ${x} ${yUp - 6} Z" fill="#3a46b8" opacity="0.9"/>`;
   });
   (sr.cross_under || []).forEach(i => {
     if (i < g.first || i > g.last) return;
     const x = g.x(i);
-    out += `<path d="M ${x - 3} ${yDn} L ${x + 3} ${yDn} L ${x} ${yDn + 6} Z" fill="#8a5cc8" opacity="0.9"/>`;
+    out += `<path d="M ${x - 3} ${yDn} L ${x + 3} ${yDn} L ${x} ${yDn + 6} Z" fill="#14161c" opacity="0.9"/>`;
   });
   return out;
 }
@@ -2952,9 +3130,9 @@ function timeGridSvg(c, g, sec, fs, PH, padB, forceStep) {
       const d = new Date(t * 1000), dayStart = (lt % 86400) === 0;
       const xx = (g.x(i) - barW / 2).toFixed(1);
       const lab = step >= 86400 || dayStart ? `${d.getMonth() + 1}/${d.getDate()}` : `${z(d.getHours())}:${z(d.getMinutes())}`;
-      out += `<line x1="${xx}" y1="0" x2="${xx}" y2="${PH - padB}" stroke="${dayStart ? '#2a3550' : '#1c2434'}"/>`;
+      out += `<line x1="${xx}" y1="0" x2="${xx}" y2="${PH - padB}" stroke="${dayStart ? '#7d7e82' : '#8c8c8e'}"/>`;
       if ((dayStart || key % every === 0) && !(forceStep && +xx > g.xEnd - 6 * 8.8 * fs))
-        out += `<text x="${xx}" y="${PH - 4}" dx="3" font-size="${(8.8 * fs).toFixed(1)}" font-weight="${dayStart ? 800 : 600}" fill="${dayStart ? '#8fb0b4' : '#5d7f83'}">${lab}</text>`;
+        out += `<text x="${xx}" y="${PH - 4}" dx="3" font-size="${(8.8 * fs).toFixed(1)}" font-weight="${dayStart ? 800 : 600}" fill="${dayStart ? '#2c2f36' : '#383b41'}">${lab}</text>`;
     }
     prevKey = key;
   }
@@ -2965,7 +3143,7 @@ let yDrag = null;
 // the transparent handle over a strip's value axis (+ an "M" when the
 // scale is manual) -- drawn last so it sits on top
 function yAxisHandle(g, W, H, fs, manual) {
-  return (manual ? `<text x="${W - 3}" y="${(H - 4).toFixed(1)}" text-anchor="end" font-size="${(8 * fs).toFixed(1)}" font-weight="800" fill="#5fe6d6" opacity="0.85">M</text>` : '') +
+  return (manual ? `<text x="${W - 3}" y="${(H - 4).toFixed(1)}" text-anchor="end" font-size="${(8 * fs).toFixed(1)}" font-weight="800" fill="#2a3594" opacity="0.85">M</text>` : '') +
     `<rect class="yaxis" x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${H}" fill="transparent"><title>scale: drag = compress / expand · wheel = zoom · double-click = auto</title></rect>`;
 }
 // which SCALE of a panel is under the pointer: price pane, ADX strip or
@@ -3047,13 +3225,13 @@ function cascPanelSvg(tf, b, W) {
   // window start / left edge, to the right edge), so no panel ever shows
   // a channel cut off above or below the candles -- the candles get
   // smaller instead, which is the point.
-  const mp = b.market_profile;
+  const mp = HYB[tf] && !hybSt(tf).ch[tf] ? null : b.market_profile;      // the panel's own CH button
   const er = mp ? mpEdgeRange(mp, Math.max(mp.oldest_index, from), from + span - 0.5) : null;
   if (er && !l3On() && isFinite(er.lo) && isFinite(er.hi)) { lo = Math.min(lo, er.lo); hi = Math.max(hi, er.hi); }   // L1 fits too since it went hybrid (2026-12-12)
   const erH = b.hyb_overlay ? mpEdgeRange(b.hyb_overlay, Math.max(b.hyb_overlay.oldest_index, from), from + span - 0.5) : null;
   if (erH && isFinite(erH.lo) && isFinite(erH.hi)) { lo = Math.min(lo, erH.lo); hi = Math.max(hi, erH.hi); }
-  const chLines = l1ChLines(tf, c, g);
-  chLines.forEach(L => { if (l3 && L.tf === '4h') return; lo = Math.min(lo, L.d0, L.d1); hi = Math.max(hi, L.u0, L.u1); });   // L3: 4H is clipped, not fitted
+  const chLines = l1ChLines(tf, c, g).concat(hybChLines(tf, c, g));
+  chLines.forEach(L => { if ((l3 && L.tf === '4h') || L.nofit) return; lo = Math.min(lo, L.d0, L.d1); hi = Math.max(hi, L.u0, L.u1); });   // L3: 4H is clipped, not fitted
   const pad = (hi - lo) * 0.07 || hi * 0.01; lo -= pad; hi += pad;
   const yv = cascYView[tf], manual = !!(yv && yv.hi > yv.lo);
   if (manual) { lo = yv.lo; hi = yv.hi; }
@@ -3063,15 +3241,15 @@ function cascPanelSvg(tf, b, W) {
   const clip = `cascClip-${tf}`;
   let svg = `<svg class="price" viewBox="0 0 ${W} ${CASC_PH}" width="${W}" height="${CASC_PH}">` +
     `<defs><clipPath id="${clip}"><rect x="0" y="0" width="${g.xEnd}" height="${CASC_PH}"/></clipPath>` +
-    `<radialGradient id="lamp-${tf}U"><stop offset="0" stop-color="#52f2dc" stop-opacity=".6"/><stop offset=".5" stop-color="#52f2dc" stop-opacity=".22"/><stop offset="1" stop-color="#52f2dc" stop-opacity="0"/></radialGradient>` +
-    `<radialGradient id="lamp-${tf}D"><stop offset="0" stop-color="#c08bff" stop-opacity=".6"/><stop offset=".5" stop-color="#c08bff" stop-opacity=".22"/><stop offset="1" stop-color="#c08bff" stop-opacity="0"/></radialGradient></defs>`;
+    `<radialGradient id="lamp-${tf}U"><stop offset="0" stop-color="#2438ff" stop-opacity=".6"/><stop offset=".5" stop-color="#2438ff" stop-opacity=".22"/><stop offset="1" stop-color="#2438ff" stop-opacity="0"/></radialGradient>` +
+    `<radialGradient id="lamp-${tf}D"><stop offset="0" stop-color="#000000" stop-opacity=".6"/><stop offset=".5" stop-color="#000000" stop-opacity=".22"/><stop offset="1" stop-color="#000000" stop-opacity="0"/></radialGradient></defs>`;
   // own strip for the price axis, so its labels never collide with the
   // neighbouring panel
-  svg += `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${CASC_PH}" fill="rgba(12,12,13,.6)"/>` +
-         `<line x1="${g.xEnd}" y1="0" x2="${g.xEnd}" y2="${CASC_PH}" stroke="#1b3942"/>`;
+  svg += `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${CASC_PH}" fill="rgba(0,0,0,.035)"/>` +
+         `<line x1="${g.xEnd}" y1="0" x2="${g.xEnd}" y2="${CASC_PH}" stroke="#7b7c7f"/>`;
   niceTicks(lo, hi, Math.round((big ? 6 : 5) * fs)).forEach(v => {
-    svg += `<line x1="${padL}" y1="${y(v)}" x2="${g.xEnd}" y2="${y(v)}" stroke="#12343c"/>` +
-           `<text x="${g.xEnd + 5}" y="${y(v) + 3.5 * fs}" font-size="${(9.5 * fs).toFixed(1)}" fill="#8fb0b4">${fmtPrice(v)}</text>`;
+    svg += `<line x1="${padL}" y1="${y(v)}" x2="${g.xEnd}" y2="${y(v)}" stroke="#8c8c8e"/>` +
+           `<text x="${g.xEnd + 5}" y="${y(v) + 3.5 * fs}" font-size="${(9.5 * fs).toFixed(1)}" fill="#2c2f36">${fmtPrice(v)}</text>`;
   });
   svg += `<g clip-path="url(#${clip})">`;
   svg += timeGridSvg(c, g, BAR_SEC[tf], fs, CASC_PH, padB, l3 ? BAR_SEC[ladder.grid] : 0);
@@ -3080,6 +3258,8 @@ function cascPanelSvg(tf, b, W) {
   svg += l1ChSvg(chLines, y, fs, g.sc);
   if (b.hyb_overlay) svg += hybChSvg(b.hyb_overlay, g, y, fs, HYB[tf].col, HYB[tf].lo);
   if (HYB[tf] && hybSt(tf).box) svg += htfBoxSvg(tf, c, g, y, fs, barW);
+  if (HYB[tf] && hybSt(tf).ob) svg += obSvg(tf, c, g, y, fs);
+  if (HYB[tf] && hybSt(tf).zone) svg += adxZoneSvg(b, c, g, y);
   const srGold = HYB[tf] ? srMatch(srOtherZones(tf)) : null;
   if (!HYB[tf] || hybSt(tf).srHi) svg += srv2Svg(b.srv2, g, y, c[n - 1].c, CASC_PH, padL, padT, padB, true, null, srGold);
   if (b.srv2_30m && (!HYB[tf] || hybSt(tf).srLo)) svg += srv2Svg(b.srv2_30m, g, y, c[n - 1].c, CASC_PH, padL, padT, padB, false, SR_LO_COL);   // finer set never golds: see srOtherZones
@@ -3093,8 +3273,9 @@ function cascPanelSvg(tf, b, W) {
   // candles keep their own up/down colors -- the Impulse MACD "Bar Color"
   // was tried 2026-11-28 and switched off the next day (user: candles must
   // be green/red by direction); the strip below carries the indicator
-  if (c[n - 1]) svg += `<rect x="${(g.x(n - 1) - barW / 2).toFixed(1)}" y="0" width="${barW.toFixed(1)}" height="${CASC_PH}" fill="rgba(43,217,197,.1)"/>`;
-  svg += candlesSvg(c, g, y, Math.max(1, barW * (barW >= 6 ? 0.78 : barW >= 3 ? 0.7 : 0.6)), null, barW >= 6 ? (big ? 2 : 1.5) : 1, `lamp-${tf}`);
+  if (c[n - 1]) svg += `<rect x="${(g.x(n - 1) - barW / 2).toFixed(1)}" y="0" width="${barW.toFixed(1)}" height="${CASC_PH}" fill="rgba(58,70,184,.1)"/>`;
+  if (HYB[tf] && BIG_CANDLES[tf] && hybSt(tf).big) svg += bigCandleSvg(tf, c, g, y);      // the bigger candles INSTEAD of the panel's own
+  else svg += candlesSvg(c, g, y, Math.max(1, barW * (barW >= 6 ? 0.78 : barW >= 3 ? 0.7 : 0.6)), null, barW >= 6 ? (big ? 2 : 1.5) : 1, `lamp-${tf}`);
   svg += nsdtLineSvg(b.nsdt, g, y, n, big ? 3.2 : 2.4);
   if (b.prsi && (!HYB[tf] || hybSt(tf).prsi)) svg += prsiSvg(b.prsi, c, g, y, fs, big);
   if (HYB[tf]) svg += bookSvg(padT, fs);          // Revolut X order-book pressure (2026-12-12)
@@ -3105,7 +3286,7 @@ function cascPanelSvg(tf, b, W) {
     // the forming bar's slot is lit as a full-height column, the candle
     // itself outlined; the countdown lives in the header + FORMING inset
     const xx = g.x(n - 1), halfw = Math.max(1.5, barW * 0.5);
-    const colf = kf.c >= kf.o ? '#23d6be' : '#a763f0';
+    const colf = kf.c >= kf.o ? '#3a46b8' : '#14161c';
     // (TV3: column drawn behind the candles above; no dashed outline)
     // (the close countdown lives in the FORMING inset's title row and the
     // header chip -- user removed the label at the candle, 2026-11-26)
@@ -3117,12 +3298,12 @@ function cascPanelSvg(tf, b, W) {
   svg += `</g>`;
   if (l3) {                                                            // wall clock in the axis column, under the price axis
     const d = new Date(), z = v => String(v).padStart(2, '0');
-    svg += `<text x="${g.xEnd + 5}" y="${CASC_PH - 4}" font-size="${(8.8 * fs).toFixed(1)}" font-weight="700" fill="#5d7f83">${z(d.getHours())}:${z(d.getMinutes())} now</text>`;
+    svg += `<text x="${g.xEnd + 5}" y="${CASC_PH - 4}" font-size="${(8.8 * fs).toFixed(1)}" font-weight="700" fill="#383b41">${z(d.getHours())}:${z(d.getMinutes())} now</text>`;
   }
   // channel edge tags on the axis strip (under the last-price tag)
   svg += mpAxisTagsSvg(mp, g, y, fs, padR, CASC_PH, padT, padB);
   // last price: dotted line + tag on the axis strip
-  const last = c[n - 1].c, lc = c[n - 1].c >= c[n - 1].o ? '#23d6be' : '#a763f0';
+  const last = c[n - 1].c, lc = c[n - 1].c >= c[n - 1].o ? '#3a46b8' : '#14161c';
   const ly = Math.min(Math.max(y(last), padT), CASC_PH - padB);
   const th = Math.round(15 * fs);
   svg += `<line x1="${padL}" y1="${ly}" x2="${g.xEnd}" y2="${ly}" stroke="${lc}" stroke-dasharray="1,3" opacity="0.7"/>` +
@@ -3133,9 +3314,9 @@ function cascPanelSvg(tf, b, W) {
   // thin ADX strip (L3: 24 px strips, so their type does not scale with the pane)
   const a = b.adx, sfs = l3 ? 1.05 : fs;
   let s2 = `<svg class="adx" viewBox="0 0 ${W} ${CASC_AH}" width="${W}" height="${CASC_AH}">` +
-    `<line x1="0" y1="0.5" x2="${W}" y2="0.5" stroke="#1b3942"/>` +
-    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${CASC_AH}" fill="rgba(12,12,13,.6)"/>` +
-    `<text x="${padL + 4}" y="${(10 * sfs).toFixed(1)}" font-size="${(8.5 * sfs).toFixed(1)}" font-weight="800" fill="#5a7c81" letter-spacing="1">ADX 14 · DI±</text>`;
+    `<line x1="0" y1="0.5" x2="${W}" y2="0.5" stroke="#7b7c7f"/>` +
+    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${CASC_AH}" fill="rgba(0,0,0,.035)"/>` +
+    `<text x="${padL + 4}" y="${(10 * sfs).toFixed(1)}" font-size="${(8.5 * sfs).toFixed(1)}" font-weight="800" fill="#3a3d44" letter-spacing="1">ADX 14 · DI±</text>`;
   if (l3) s2 += newsMarksSvg(g, c, CASC_AH, 'strip');
   if (a && a.adx) {
     let lo2 = ADX_LEVEL_JS, hi2 = ADX_LEVEL_JS;
@@ -3147,15 +3328,15 @@ function cascPanelSvg(tf, b, W) {
     if (m2 && m2.hi > m2.lo) { lo2 = m2.lo; hi2 = m2.hi; }
     g.st = g.st || {}; g.st.adx = { lo: lo2, hi: hi2, PH: CASC_AH, padT: 4, padB: 6, manual: !!m2 };
     const y2 = v => 4 + (CASC_AH - 10) - (v - lo2) / (hi2 - lo2) * (CASC_AH - 10);
-    s2 += `<line x1="${padL}" y1="${y2(ADX_LEVEL_JS)}" x2="${g.xEnd}" y2="${y2(ADX_LEVEL_JS)}" stroke="#eef0f2" stroke-dasharray="4,3" opacity="0.4"/>`;
+    s2 += `<line x1="${padL}" y1="${y2(ADX_LEVEL_JS)}" x2="${g.xEnd}" y2="${y2(ADX_LEVEL_JS)}" stroke="#3c3f46" stroke-dasharray="4,3" opacity="0.4"/>`;
     const poly = (arr, col, w) => {
       let dd = '';
       for (let i = g.first; i <= g.last; i++) if (arr[i] != null) dd += (dd ? ' L ' : 'M ') + g.x(i).toFixed(1) + ' ' + y2(arr[i]).toFixed(1);
       return dd ? `<path d="${dd}" fill="none" stroke="${col}" stroke-width="${w}"/>` : '';
     };
-    s2 += poly(a.di_minus, '#8a5cc8', big ? 1.3 : 1.1) + poly(a.di_plus, '#1e8a7c', big ? 1.3 : 1.1) + poly(a.adx, '#ffd24a', big ? 1.8 : 1.5);
+    s2 += poly(a.di_minus, '#e0312c', big ? 1.5 : 1.3) + poly(a.di_plus, '#12a150', big ? 1.5 : 1.3) + poly(a.adx, '#ffd500', big ? 2 : 1.7);   // green DI+ / red DI- / yellow ADX (user, 2026-12-22)
     const la = a.adx[n - 1];
-    if (la != null) s2 += `<text x="${g.xEnd + 5}" y="${Math.min(Math.max(y2(la), 9 * sfs), CASC_AH - 3)}" font-size="${(9.5 * sfs).toFixed(1)}" font-weight="700" fill="#ffd24a">${la.toFixed(1)}</text>`;
+    if (la != null) s2 += `<text x="${g.xEnd + 5}" y="${Math.min(Math.max(y2(la), 9 * sfs), CASC_AH - 3)}" font-size="${(9.5 * sfs).toFixed(1)}" font-weight="800" fill="#ffd500">${la.toFixed(1)}</text>`;
     s2 += yAxisHandle(g, W, CASC_AH, sfs, !!m2);
   }
   s2 += `</svg>`;
@@ -3173,9 +3354,9 @@ function cascPanelSvg(tf, b, W) {
 function imacdStripSvg(tf, b, g, W, IH, fs, padL, padR) {
   const im = b.imacd, n = b.candles.length;
   let s3 = `<svg class="imacd" viewBox="0 0 ${W} ${IH}" width="${W}" height="${IH}">` +
-    `<line x1="0" y1="0.5" x2="${W}" y2="0.5" stroke="#1b3942"/>` +
-    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${IH}" fill="rgba(12,12,13,.6)"/>` +
-    `<text x="${padL + 4}" y="${(10 * fs).toFixed(1)}" font-size="${(8.5 * fs).toFixed(1)}" font-weight="800" fill="#5a7c81" letter-spacing="1">IMPULSE MACD 34 · 9</text>`;
+    `<line x1="0" y1="0.5" x2="${W}" y2="0.5" stroke="#7b7c7f"/>` +
+    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${IH}" fill="rgba(0,0,0,.035)"/>` +
+    `<text x="${padL + 4}" y="${(10 * fs).toFixed(1)}" font-size="${(8.5 * fs).toFixed(1)}" font-weight="800" fill="#3a3d44" letter-spacing="1">IMPULSE MACD 34 · 9</text>`;
   if (l3On() && tf === '5m') s3 += newsMarksSvg(g, b.candles, IH, 'strip');
   if (!im || !im.md) return s3 + `</svg>`;
   let lo = 0, hi = 0;
@@ -3292,16 +3473,16 @@ function bookSvg(padT, fs) {
   const w1 = t1.length * fsz * 0.64, w2 = t2.length * fsz * 0.64, w3 = t3.length * fsz * 0.62;
   const X = 8, H = Math.max(fsz, barH) + 9, W = 20 + w1 + gap + barW + gap + w2 + gap + w3;
   const Y = padT + 6, yMid = Y + H / 2;
-  const edge = b >= 55 ? '#23d6be' : b <= 45 ? '#a763f0' : '#1b3942';   // verdict = the border colour
+  const edge = b >= 55 ? '#3a46b8' : b <= 45 ? '#14161c' : '#7b7c7f';   // verdict = the border colour
   const txt = (x, t, col, wgt) => `<text x="${x.toFixed(1)}" y="${(yMid + fsz * 0.36).toFixed(1)}" font-size="${fsz.toFixed(1)}" font-weight="${wgt || 800}" fill="${col}">${t}</text>`;
   let x = X + 10;
-  let s = `<g pointer-events="none"><rect x="${X}" y="${Y.toFixed(1)}" width="${W.toFixed(1)}" height="${H.toFixed(1)}" rx="7" fill="rgba(8,20,25,.75)" stroke="${edge}"/>`;
-  s += txt(x, t1, '#23d6be'); x += w1 + gap;
-  s += `<rect x="${x.toFixed(1)}" y="${(yMid - barH / 2).toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="#a763f0"/>` +
-       `<rect x="${x.toFixed(1)}" y="${(yMid - barH / 2).toFixed(1)}" width="${(barW * b / 100).toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="#23d6be"/>`;
+  let s = `<g pointer-events="none"><rect x="${X}" y="${Y.toFixed(1)}" width="${W.toFixed(1)}" height="${H.toFixed(1)}" rx="7" fill="rgba(158,158,160,.75)" stroke="${edge}"/>`;
+  s += txt(x, t1, '#3a46b8'); x += w1 + gap;
+  s += `<rect x="${x.toFixed(1)}" y="${(yMid - barH / 2).toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="#14161c"/>` +
+       `<rect x="${x.toFixed(1)}" y="${(yMid - barH / 2).toFixed(1)}" width="${(barW * b / 100).toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="#3a46b8"/>`;
   x += barW + gap;
-  s += txt(x, t2, '#a763f0'); x += w2 + gap;
-  s += txt(x, t3, '#8fb0b4', 700);
+  s += txt(x, t2, '#14161c'); x += w2 + gap;
+  s += txt(x, t3, '#2c2f36', 700);
   return s + `</g>`;
 }
 // which venue's book the server read: Revolut X with API keys configured,
@@ -3321,10 +3502,10 @@ function renderBook() {
     else if (!d.ok) el.innerHTML = `<small class="dim">order book: ${esc(d.error || 'n/a')}</small>`;
     else {
       const b = d.bid_pct, a = +(100 - b).toFixed(2);
-      const v = b >= 55 ? ['BUYING', '#23d6be'] : b <= 45 ? ['SELLING', '#a763f0'] : ['BALANCED', '#8fb0b4'];
-      el.innerHTML = `<div class="bt"><span style="color:#23d6be">Bid ${b.toFixed(1)}%</span>` +
+      const v = b >= 55 ? ['BUYING', '#3a46b8'] : b <= 45 ? ['SELLING', '#14161c'] : ['BALANCED', '#2c2f36'];
+      el.innerHTML = `<div class="bt"><span style="color:#3a46b8">Bid ${b.toFixed(1)}%</span>` +
         `<span class="vd" style="color:${v[1]}">${v[0]}</span>` +
-        `<span style="color:#a763f0">Ask ${a.toFixed(1)}%</span></div>` +
+        `<span style="color:#14161c">Ask ${a.toFixed(1)}%</span></div>` +
         `<div class="bar" title="${bookTitle()}"><i style="width:${b}%"></i></div>` +
         `<div class="bts">${d.src === 'binance' ? 'Binance book (no keys)' : 'Revolut X book'} · ${d.levels} levels · refreshed ⟳ ${fmtClock(d.at)}</div>`;
     }
@@ -3386,11 +3567,11 @@ function cascFormSvg(tf, b, W) {
   const cdW = cdTxt.length * 0.66 * 9 * f + 10;
   const ty = (FH / 2 + 3.5 * f).toFixed(1);
   let s = `<svg class="form" viewBox="0 0 ${W} ${FH}" width="${W}" height="${FH}">` +
-    `<rect x="0" y="0" width="${W}" height="${FH}" fill="rgba(255,255,255,.015)"/>` +
-    `<line x1="0" y1="${FH - 0.5}" x2="${W}" y2="${FH - 0.5}" stroke="#1b3942"/>` +
-    `<text x="8" y="${ty}" font-size="${(8.5 * f).toFixed(1)}" font-weight="800" fill="#8fb0b4" letter-spacing="1">${title}</text>` +
+    `<rect x="0" y="0" width="${W}" height="${FH}" fill="rgba(0,0,0,0.012)"/>` +
+    `<line x1="0" y1="${FH - 0.5}" x2="${W}" y2="${FH - 0.5}" stroke="#7b7c7f"/>` +
+    `<text x="8" y="${ty}" font-size="${(8.5 * f).toFixed(1)}" font-weight="800" fill="#2c2f36" letter-spacing="1">${title}</text>` +
     `<text class="cdl" data-close="${kf.t + sec}" data-sec="${sec}" x="${W - 8}" y="${ty}" text-anchor="end" ` +
-    `font-size="${(9 * f).toFixed(1)}" font-weight="800" fill="#5fe6d6">${cdTxt}</text>`;
+    `font-size="${(9 * f).toFixed(1)}" font-weight="800" fill="#2a3594">${cdTxt}</text>`;
   const ax = 8 + titleW, bx = W - 8 - cdW, inner = bx - ax;
   if (inner < 60) return s + `</svg>`;        // too narrow for the picture: label + countdown only
   let lo = kf.l, hi = kf.h;
@@ -3399,7 +3580,7 @@ function cascFormSvg(tf, b, W) {
   const pT = 5, pB = 6, plotH = FH - pT - pB;
   const yy = v => pT + plotH - (v - lo) / (hi - lo) * plotH;
   const drawC = (k, cx, bw, op) => {
-    const col = k.c >= k.o ? '#23d6be' : '#a763f0';
+    const col = k.c >= k.o ? '#3a46b8' : '#14161c';
     const top = yy(Math.max(k.o, k.c)), bot = yy(Math.min(k.o, k.c));
     return `<line x1="${cx.toFixed(1)}" y1="${yy(k.h).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${yy(k.l).toFixed(1)}" stroke="${col}" stroke-width="1" opacity="${op}"/>` +
            `<rect x="${(cx - bw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1.2, bot - top).toFixed(1)}" fill="${col}" opacity="${op}"/>`;
@@ -3410,13 +3591,13 @@ function cascFormSvg(tf, b, W) {
     for (let j = 0; j < expected; j++) {
       const cx = ax + slotW * (j + 0.5);
       if (subs[j]) s += drawC(subs[j], cx, bw, j === subs.length - 1 ? 1 : 0.8);
-      else s += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${pT}" width="${bw.toFixed(1)}" height="${plotH.toFixed(1)}" rx="1.5" fill="none" stroke="#34405a" stroke-dasharray="2,2"/>`;
+      else s += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${pT}" width="${bw.toFixed(1)}" height="${plotH.toFixed(1)}" rx="1.5" fill="none" stroke="#747477" stroke-dasharray="2,2"/>`;
     }
-    s += `<text x="${(ax + leftW + 4).toFixed(1)}" y="${(FH / 2 + 4 * f).toFixed(1)}" font-size="${(11 * f).toFixed(1)}" fill="#5a7c81">→</text>`;
+    s += `<text x="${(ax + leftW + 4).toFixed(1)}" y="${(FH / 2 + 4 * f).toFixed(1)}" font-size="${(11 * f).toFixed(1)}" fill="#3a3d44">→</text>`;
   }
   const rx = prevTf ? ax + leftW + 18 + (inner - leftW - 22) / 2 : ax + inner / 2;
   const rbw = Math.max(6, Math.min(14, inner * 0.08));
-  s += `<rect x="${(rx - rbw / 2 - 5).toFixed(1)}" y="${pT - 2}" width="${(rbw + 10).toFixed(1)}" height="${(plotH + 4).toFixed(1)}" rx="2.5" fill="rgba(43,217,197,.07)" stroke="#2bd9c5" stroke-dasharray="3,2" opacity=".85"/>`;
+  s += `<rect x="${(rx - rbw / 2 - 5).toFixed(1)}" y="${pT - 2}" width="${(rbw + 10).toFixed(1)}" height="${(plotH + 4).toFixed(1)}" rx="2.5" fill="rgba(58,70,184,.07)" stroke="#4a57c9" stroke-dasharray="3,2" opacity=".85"/>`;
   s += drawC(kf, rx, rbw, 1);
   return s + `</svg>`;
 }
@@ -3482,8 +3663,8 @@ setInterval(() => { if (cascadePayload) CASC_TFS.forEach(cascCellDraw); }, 30000
    here is measured, nothing is a signal, nothing touches an order. ── */
 const ladderX = (g, c5) => t => g.x(rectIdxAt(c5, t, 300)) - g.barW / 2;
 const ladderRange = (g, c5) => ({ t0: rectTimeAt(c5, g.from, 300), t1: rectTimeAt(c5, g.from + g.span, 300) });
-const LD_SEV = { red: '#a763f0', yellow: '#2bd9c5', green: '#23d6be' }, LD_SEVW = { red: 1.5, yellow: 1.2, green: 1 };
-const LD_TXT = 'stroke="#081317" stroke-width="3" paint-order="stroke"';
+const LD_SEV = { red: '#14161c', yellow: '#4a57c9', green: '#3a46b8' }, LD_SEVW = { red: 1.5, yellow: 1.2, green: 1 };
+const LD_TXT = 'stroke="#949494" stroke-width="3" paint-order="stroke"';
 const ldf = v => (isFinite(v) ? v : 0).toFixed(1);           // every svg number finite (the NaN-in-SVG lesson)
 // measured text width (canvas) for the axis labels -- the per-char estimate
 // let a merged tick run into its neighbour; falls back to 0.78 em per char
@@ -3523,13 +3704,13 @@ function ladderRungsSvg(g, c5, W, LH) {
   const bhMax = LH - 6, fsz = LH >= 34 ? 9.5 : 9, cw = fsz * 0.62;
   let s = `<svg class="rungs" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">` +
     `<defs><clipPath id="ldRungClip"><rect x="0" y="0" width="${g.xEnd}" height="${H}"/></clipPath></defs>` +
-    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${H}" fill="rgba(12,12,13,.6)"/>` +
-    `<line x1="${g.xEnd}" y1="0" x2="${g.xEnd}" y2="${H}" stroke="#1b3942"/>` +
+    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${H}" fill="rgba(0,0,0,.035)"/>` +
+    `<line x1="${g.xEnd}" y1="0" x2="${g.xEnd}" y2="${H}" stroke="#7b7c7f"/>` +
     `<g clip-path="url(#ldRungClip)">` + newsMarksSvg(g, c5, H, 'rung');
   let ratio = '';
   on.forEach((tf, row) => {
     const y0 = row * LH, cy = y0 + LH / 2, col = LINK_COL[tf], sec = BAR_SEC[tf];
-    s += `<line x1="0" y1="${ldf(y0 + LH - 0.5)}" x2="${g.xEnd}" y2="${ldf(y0 + LH - 0.5)}" stroke="#1b3942"/>`;   // (the RATIO column names the lane)
+    s += `<line x1="0" y1="${ldf(y0 + LH - 0.5)}" x2="${g.xEnd}" y2="${ldf(y0 + LH - 0.5)}" stroke="#7b7c7f"/>`;   // (the RATIO column names the lane)
     const b = cascadePayload.timeframes[tf], r = ladderRatio(tf);
     if (!b || !b.candles || b.candles.length < 2 || !r) {
       ratio += `<text x="${g.xEnd + 5}" y="${ldf(cy + 3.5)}" font-size="${fsz}" font-weight="800" fill="${col}">${tf.toUpperCase()} · no data</text>`;
@@ -3544,7 +3725,7 @@ function ladderRungsSvg(g, c5, W, LH) {
       const x0 = Math.max(padL, xa), x1 = Math.min(g.xEnd, xb), w = x1 - x0;
       if (w <= 0) continue;
       const rng = k.h - k.l, hRel = ref > 0 && rng > 0 ? Math.min(1, Math.max(0.15, rng / ref)) : 0.15;
-      const bh = hRel * bhMax, top = cy - bh / 2, up = k.c >= k.o, fill = up ? '#23d6be' : '#a763f0';
+      const bh = hRel * bhMax, top = cy - bh / 2, up = k.c >= k.o, fill = up ? '#3a46b8' : '#14161c';
       const tip = `<title>${tf.toUpperCase()} ${timeText(k.t, true)} – ${timeText(k.t + sec)}${forming ? ' · forming' : ''}\nO ${fmtPrice(k.o)} H ${fmtPrice(k.h)} L ${fmtPrice(k.l)} C ${fmtPrice(k.c)}\nrange ${ref > 0 ? (rng / ref).toFixed(2) + '× the 20-bar mean' : '—'}</title>`;
       if (xa >= padL) s += `<line x1="${ldf(xa)}" y1="${y0}" x2="${ldf(xa)}" y2="${y0 + LH}" stroke="${col}" opacity=".35"/>`;
       if (w < 6) {                                             // zoomed far out: a 2 px direction bar, no body
@@ -3558,14 +3739,14 @@ function ladderRungsSvg(g, c5, W, LH) {
         continue;
       }
       const xn = Math.min(x1, Math.max(x0, X(now)));
-      s += `<g>${tip}<rect x="${ldf(x0)}" y="${ldf(top)}" width="${ldf(w)}" height="${ldf(bh)}" fill="none" stroke="#2bd9c5" stroke-width="1.2" stroke-dasharray="3,2" opacity=".9"/>` +
+      s += `<g>${tip}<rect x="${ldf(x0)}" y="${ldf(top)}" width="${ldf(w)}" height="${ldf(bh)}" fill="none" stroke="#4a57c9" stroke-width="1.2" stroke-dasharray="3,2" opacity=".9"/>` +
            `<rect x="${ldf(x0 + 1)}" y="${ldf(by0)}" width="${ldf(Math.max(0, xn - x0 - 1))}" height="${ldf(by1 - by0)}" fill="${fill}" opacity=".85"/></g>`;
       if (w >= 90) {
         // ⏱ countdown (class cdl: the 1 s ticker rewrites that whole text) + the k/N count as its OWN text;
         // a block running off the right edge pins both left of the edge
         const ty = ldf(cy + 3.5), kn = `${r.k}/${r.N}`, cdTxt = '⏱ ' + fmtLeft(Math.max(0, k.t + sec - now));
-        const cdl = (x, anc) => `<text class="cdl" data-close="${k.t + sec}" data-sec="${sec}" x="${ldf(x)}" y="${ty}" text-anchor="${anc}" font-size="${fsz}" font-weight="800" fill="#5fe6d6" ${LD_TXT}>${cdTxt}</text>`;
-        const knt = (x, anc) => `<text x="${ldf(x)}" y="${ty}" text-anchor="${anc}" font-size="${fsz}" font-weight="800" fill="#5fe6d6" ${LD_TXT}>${kn}</text>`;
+        const cdl = (x, anc) => `<text class="cdl" data-close="${k.t + sec}" data-sec="${sec}" x="${ldf(x)}" y="${ty}" text-anchor="${anc}" font-size="${fsz}" font-weight="800" fill="#2a3594" ${LD_TXT}>${cdTxt}</text>`;
+        const knt = (x, anc) => `<text x="${ldf(x)}" y="${ty}" text-anchor="${anc}" font-size="${fsz}" font-weight="800" fill="#2a3594" ${LD_TXT}>${kn}</text>`;
         // the text starts in the still-empty future part of the frame (the body ends at xn), so the body stays visible
         const cdW = cdTxt.length * cw, knW = kn.length * cw, xr = Math.min(x1, g.xEnd), tx = Math.max(x0 + 4, xn + 3);
         if (tx + cdW + 4 + knW + 6 <= xr) s += cdl(tx, 'start') + knt(xr - 4, 'end');
@@ -3577,9 +3758,9 @@ function ladderRungsSvg(g, c5, W, LH) {
     // the RATIO column: direction · close-in-range · k/N, then range× + the close countdown
     const ax = g.xEnd + 5, cir = Math.round(r.cir * 100);
     ratio += `<g><title>${tf.toUpperCase()} forming bar: ${r.up ? 'up' : 'down'} · closes at ${cir}% of its own range (0 = at the low, 100 = at the high) · ${r.k} of ${r.N} five-minute bars inside so far\nR = its range so far vs the mean of the previous 20 closed ${tf.toUpperCase()} bars · then the time to its close</title>` +
-      `<text x="${ax}" y="${ldf(y0 + LH / 2 - 2)}" font-size="${fsz}" font-weight="800" fill="${col}">${tf.toUpperCase()} <tspan fill="${r.up ? '#23d6be' : '#a763f0'}">${r.up ? '▲' : '▼'}</tspan>${cir}% ${r.k}/${r.N}</text>` +
+      `<text x="${ax}" y="${ldf(y0 + LH / 2 - 2)}" font-size="${fsz}" font-weight="800" fill="${col}">${tf.toUpperCase()} <tspan fill="${r.up ? '#3a46b8' : '#14161c'}">${r.up ? '▲' : '▼'}</tspan>${cir}% ${r.k}/${r.N}</text>` +
       `<text x="${ax}" y="${ldf(y0 + LH / 2 + 9)}" font-size="${fsz}" font-weight="700" fill="${col}" opacity=".85">R ${r.rangeX.toFixed(1)}×</text>` +
-      `<text class="cdl" data-close="${r.closeT}" data-sec="${sec}" x="${ldf(ax + (3 + r.rangeX.toFixed(1).length) * cw + 4)}" y="${ldf(y0 + LH / 2 + 9)}" font-size="${fsz}" font-weight="700" fill="#5fe6d6">⏱ ${fmtLeft(Math.max(0, r.closeT - now))}</text></g>`;
+      `<text class="cdl" data-close="${r.closeT}" data-sec="${sec}" x="${ldf(ax + (3 + r.rangeX.toFixed(1).length) * cw + 4)}" y="${ldf(y0 + LH / 2 + 9)}" font-size="${fsz}" font-weight="700" fill="#2a3594">⏱ ${fmtLeft(Math.max(0, r.closeT - now))}</text></g>`;
   });
   return s + `</g>` + ratio + `</svg>`;
 }
@@ -3635,11 +3816,11 @@ function ladderNewsSvg(g, c5, W, H) {
   const soon = nwNext && nwNext.sev === 'red' && nwNext.ts - now < CAL_SOON_MS ? ' soon' : '';
   let s = `<svg class="news" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">` +
     `<defs><clipPath id="ldNewsClip"><rect x="0" y="0" width="${g.xEnd}" height="${H}"/></clipPath></defs>` +
-    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${H}" fill="rgba(12,12,13,.6)"/>` +
-    `<line x1="${g.xEnd}" y1="0" x2="${g.xEnd}" y2="${H}" stroke="#1b3942"/>` +
-    `<line x1="0" y1="${H - 0.5}" x2="${g.xEnd}" y2="${H - 0.5}" stroke="#1b3942"/>` +
+    `<rect x="${g.xEnd}" y="0" width="${W - g.xEnd}" height="${H}" fill="rgba(0,0,0,.035)"/>` +
+    `<line x1="${g.xEnd}" y1="0" x2="${g.xEnd}" y2="${H}" stroke="#7b7c7f"/>` +
+    `<line x1="0" y1="${H - 0.5}" x2="${g.xEnd}" y2="${H - 0.5}" stroke="#7b7c7f"/>` +
     `<g clip-path="url(#ldNewsClip)">` + newsMarksSvg(g, c5, H, 'news') +
-    `<text x="${padL + 3}" y="${ty}" font-size="8" font-weight="800" letter-spacing="1" fill="#5a7c81">NEWS</text>`;
+    `<text x="${padL + 3}" y="${ty}" font-size="8" font-weight="800" letter-spacing="1" fill="#3a3d44">NEWS</text>`;
   const vis = groups.map(gr => ({ gr, x: X(gr.ts / 1000) }))
     .filter(o => isFinite(o.x) && o.x >= padL && o.x <= g.xEnd && o.gr.ts / 1000 >= t0 && o.gr.ts / 1000 <= t1).sort((a, b) => a.x - b.x);
   const who = e => esc(e.ccy || (e.country || '').slice(0, 3).toUpperCase());
@@ -3684,13 +3865,13 @@ function ladderNewsSvg(g, c5, W, H) {
       const gr = groups.find(q => q.ts === nwNext.ts), top = gr && gr.evs.slice().sort((a, b) => CAL_RANK[b.impact] - CAL_RANK[a.impact])[0];
       const col = LD_SEV[nwNext.sev], lab = `→ ${hm(nwNext.ts)} ${top ? who(top) : ''} ▸`, bw = lab.length * cw + 12;
       s += `<g data-ld="news" data-v="${nwNext.ts}"><title>${esc((top ? top.title : 'next release') + '\nin ' + newsLeft(nwNext.ts - now) + '\nclick = pan the chart to it')}</title>` +
-        `<rect x="${ldf(g.xEnd - bw - 2)}" y="2" width="${ldf(bw)}" height="${H - 4}" rx="3" fill="rgba(12,12,13,.8)" stroke="${col}" stroke-opacity=".6"/>` +
+        `<rect x="${ldf(g.xEnd - bw - 2)}" y="2" width="${ldf(bw)}" height="${H - 4}" rx="3" fill="rgba(158,158,160,.8)" stroke="${col}" stroke-opacity=".6"/>` +
         `<text x="${ldf(g.xEnd - 8)}" y="${ty}" text-anchor="end" font-size="${fsz}" font-weight="800" fill="${col}">${lab}</text></g>`;
     }
   }
-  s += `</g><text x="${g.xEnd + 5}" y="${ty}" font-size="8.5" font-weight="800" letter-spacing=".5" fill="#8fb0b4">NEXT</text>`;
+  s += `</g><text x="${g.xEnd + 5}" y="${ty}" font-size="8.5" font-weight="800" letter-spacing=".5" fill="#2c2f36">NEXT</text>`;
   if (nwNext) s += `<text class="nwc${soon}" data-ts="${nwNext.ts}" x="${g.xEnd + 34}" y="${ty}" font-size="${fsz}" font-weight="800" fill="${LD_SEV[nwNext.sev]}">${newsLeft(nwNext.ts - now)}</text>`;
-  else s += `<text x="${g.xEnd + 34}" y="${ty}" font-size="${fsz}" font-weight="700" fill="#5a7c81">—</text>`;
+  else s += `<text x="${g.xEnd + 34}" y="${ty}" font-size="${fsz}" font-weight="700" fill="#3a3d44">—</text>`;
   return s + `</svg>`;
 }
 // ▴ ticks on the pane's time axis where each switched-on rung's forming bar
@@ -3714,7 +3895,7 @@ function ladderCloseTicksSvg(g, c5, PH, padB) {
   items.forEach(it => { const m = merged[merged.length - 1]; if (m && ((m.xc > pinX && it.xc > pinX) || it.xc - m.xc < fsz * 1.2)) { m.tfs.push(it.tf); m.all.push(it); } else merged.push({ xc: it.xc, closeT: it.closeT, sec: it.sec, tfs: [it.tf], all: [it] }); });
   const tip = (m, more) => `<title>${m.all.map(it => it.tf.toUpperCase() + ' close at ' + timeText(it.closeT)).join(' · ')}${more || ''}</title>`;
   const cdTxt = m => '⏱ ' + fmtLeft(Math.max(0, m.closeT - now));
-  const cdl = (m, x, anc, w) => `<text class="cdl" data-close="${m.closeT}" data-sec="${m.sec}" x="${ldf(x)}" y="${ldf(y)}" text-anchor="${anc}" font-size="${fsz}" font-weight="${w}" fill="#5fe6d6" ${LD_TXT}>${cdTxt(m)}</text>`;
+  const cdl = (m, x, anc, w) => `<text class="cdl" data-close="${m.closeT}" data-sec="${m.sec}" x="${ldf(x)}" y="${ldf(y)}" text-anchor="${anc}" font-size="${fsz}" font-weight="${w}" fill="#2a3594" ${LD_TXT}>${cdTxt(m)}</text>`;
   const shown = merged.filter(m => m.xc >= padL && m.xc <= pinX), pinned = merged.filter(m => m.xc > pinX).reverse();
   // pinned chips at the right end of the axis, with their countdown when the
   // on-screen ticks leave the room, "▸ 4H" alone otherwise (the RATIO column
@@ -3763,8 +3944,8 @@ function ladderBtnsHtml() {
   return `<div class="ladder-btns">` +
     `<span class="grp"><b title="block height = range vs the 20-bar mean · body = open→close · dashed gold = forming, to its close · ▴ = next close · lines = releases (NEXT hatched −60/+15 min)">RUNGS</b>${tfs.map(t => bt('rung', t, t.toUpperCase(), LINK_COL[t], ladder.rungs[t], `show / hide the ${t.toUpperCase()} lane (${BAR_SEC[t] / 300} five-minute candles per block)`)).join('')}</span>` +
     `<span class="grp"><b>CH</b>${tfs.map(t => `<button type="button" data-l1ch="${t}" class="${l1Ch[l1ChKey('5m', t)] ? 'on' : ''}" style="--c:${LINK_COL[t]}" title="show / hide the ${t.toUpperCase()} market-profile channel on the 5M pane (${t === '4h' ? '4H is clipped to the pane; off-pane edges show as R ▴ / S ▾ tags' : 'the price scale stretches to fit it'})">${t.toUpperCase()}</button>`).join('')}</span>` +
-    `<span class="grp"><b>GRID</b>${tfs.map(t => bt('grid', t, t.toUpperCase(), '#8fb0b4', ladder.grid === t, `a time-grid line every ${t.toUpperCase()}`)).join('')}</span>` +
-    `<span class="grp">${bt('strips', '', 'STRIPS', '#8fb0b4', ladderStripsOn(), 'ADX + Impulse MACD strips under the pane (auto: hidden when the slot is small, so the pane keeps its height)')}</span></div>`;
+    `<span class="grp"><b>GRID</b>${tfs.map(t => bt('grid', t, t.toUpperCase(), '#2c2f36', ladder.grid === t, `a time-grid line every ${t.toUpperCase()}`)).join('')}</span>` +
+    `<span class="grp">${bt('strips', '', 'STRIPS', '#2c2f36', ladderStripsOn(), 'ADX + Impulse MACD strips under the pane (auto: hidden when the slot is small, so the pane keeps its height)')}</span></div>`;
 }
 
 /* cascade interactions: wheel = zoom around the cursor, drag = pan,
@@ -3799,7 +3980,7 @@ function cascSchedule(tf) {
   cascPending[tf] = true;
   requestAnimationFrame(() => { cascPending[tf] = false; cascCellDraw(tf); });
 }
-const LINK_COL = { '5m': '#5b8cff', '10m': '#b78cff', '15m': '#e07bd8', '30m': '#ffb35b', '1h': '#4dd0b1', '4h': '#ff7eb6' };
+const LINK_COL = { '5m': '#0a41c1', '10m': '#4e0ac1', '15m': '#9e2d95', '30m': '#c26a12', '1h': '#309b82', '4h': '#c10a59' };
 function cascLinkChanged(tf) {
   if (l1On() || l3On()) return;
   if (tf !== '4h') cascSchedule('4h');
@@ -3907,9 +4088,9 @@ function drawPalHtml() {
 // a pen stroke made on 5M / 15M / 30M belongs to all three (2026-12-08, user)
 const PEN_TFS = ['5m', '15m', '30m'];
 const penShared = (kind, a, b) => kind === 'pen' && PEN_TFS.includes(a) && (b == null || PEN_TFS.includes(b));
-const DRAW_COL = { trend: '#5fe6d6', hline: '#7deedd', ray: '#7fe0c8', pen: '#ff8fb8', text: '#e3f1ef' };
+const DRAW_COL = { trend: '#2a3594', hline: '#2a3594', ray: '#2d9e82', pen: '#c10a4d', text: '#14161a' };
 const RECT_SRC = ['5m', '10m', '30m', '1h', '4h'];
-const RECT_COL = { '5m': '#5b8cff', '10m': '#b78cff', '15m': '#e07bd8', '30m': '#ffb35b', '1h': '#4dd0b1', '4h': '#ff7eb6', '6h': '#f5d76e', '12h': '#9ad0ff' };
+const RECT_COL = { '5m': '#0a41c1', '10m': '#4e0ac1', '15m': '#9e2d95', '30m': '#c26a12', '1h': '#309b82', '4h': '#c10a59', '6h': '#b59216', '12h': '#0a6cc1' };
 let drawTool = 'pointer', rectMode = false, drawSel = null, drawDraft = null, drawMove = null, drawStore = null, drawHist = [];
 function drawLoad() {
   if (drawStore) return drawStore;
@@ -4005,7 +4186,7 @@ function drawingsSvg(tf, c, g, y, PH, fs, ticker, secIn) {
     if (d.kind === 'rect') {
       const bx = rectBox(d, tf, c, g, y, PH);
       if (!bx) return;
-      const col = d.col || RECT_COL[d.tf] || '#5b8cff';
+      const col = d.col || RECT_COL[d.tf] || '#0a41c1';
       out += `<rect class="${own ? 'urect' : 'prect'}" ${own ? `data-did="${d.id}"` : ''} x="${bx.x0.toFixed(1)}" y="${bx.y0.toFixed(1)}" ` +
              `width="${bx.w.toFixed(1)}" height="${bx.h.toFixed(1)}" rx="2" fill="${col}" fill-opacity="${own ? 0.16 : 0.12}" ` +
              `stroke="${col}" stroke-width="${sel ? 2 : 1.2}" stroke-opacity="${sel ? 1 : 0.85}"${own ? '' : ' stroke-dasharray="4,3"'}/>`;
@@ -4033,8 +4214,8 @@ function drawingsSvg(tf, c, g, y, PH, fs, ticker, secIn) {
       out += `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" stroke="${col}" stroke-width="${sel ? 2.4 : 1.6}" stroke-linecap="round" stroke-opacity="${sel ? 1 : 0.9}"/>` +
              (d.kind === 'ray' ? `<circle cx="${x0.toFixed(1)}" cy="${y0.toFixed(1)}" r="${2.5 * fs}" fill="${col}"/>` : '') +
              hit(`<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}"/>`);
-      if (sel && own) out += `<circle cx="${X(d.t0).toFixed(1)}" cy="${y(d.p0).toFixed(1)}" r="${3.5 * fs}" fill="#0b1d23" stroke="${col}" stroke-width="1.5"/>` +
-                             `<circle cx="${X(d.t1).toFixed(1)}" cy="${y(d.p1).toFixed(1)}" r="${3.5 * fs}" fill="#0b1d23" stroke="${col}" stroke-width="1.5"/>`;
+      if (sel && own) out += `<circle cx="${X(d.t0).toFixed(1)}" cy="${y(d.p0).toFixed(1)}" r="${3.5 * fs}" fill="#949494" stroke="${col}" stroke-width="1.5"/>` +
+                             `<circle cx="${X(d.t1).toFixed(1)}" cy="${y(d.p1).toFixed(1)}" r="${3.5 * fs}" fill="#949494" stroke="${col}" stroke-width="1.5"/>`;
     } else if (d.kind === 'pen') {
       if (!d.pts || d.pts.length < 2) return;
       const path = d.pts.map((p, i) => `${i ? 'L' : 'M'}${X(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(' ');
@@ -4144,7 +4325,8 @@ document.addEventListener('pointerdown', ev => {
   const hb = ev.target.closest && ev.target.closest('[data-hyb]');
   if (hb && ev.button === 0) {
     const ctf = hb.closest('.casc-cell').dataset.ctf, st = hybSt(ctf);
-    st[hb.dataset.hyb] = !st[hb.dataset.hyb];
+    const hk = hb.dataset.hyb;
+    if (hk.startsWith('ch:')) st.ch[hk.slice(3)] = !st.ch[hk.slice(3)]; else st[hk] = !st[hk];
     try { localStorage.setItem('tv3Hyb', JSON.stringify(hyb)); } catch (e) {}
     // BOTH panels redraw: the sibling's GOLD S/R depends on this panel's
     // S/R toggle (stale gold measured 2026-12-12)
@@ -4299,7 +4481,7 @@ function faviSet(col) {
   if (col === faviCur) return;
   faviCur = col;
   const el = document.getElementById('favi');
-  if (el) el.href = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="3" fill="${col || '#27c4b4'}"/></svg>`);
+  if (el) el.href = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="3" fill="${col || '#3a46b8'}"/></svg>`);
 }
 function rwPrice(t) {
   if (t === curTicker && cascadePayload && cascadePayload.ticker === t) {
@@ -4335,7 +4517,7 @@ function rectWatch() {
     ? `${n.inside ? '▣ IN' : '⏳'} ${n.t} ${n.r.tf.toUpperCase()}` + (n.inside ? ` · ↑${n.up.toFixed(1)}% ↓${n.dn.toFixed(1)}%` : '') +
       (n.nearEnd ? ` · ends in ${fmtLeft(n.left)}` : '') + (notes.length > 1 ? ` (+${notes.length - 1})` : '') + ' · TV2'
     : 'TV2';
-  faviSet(!n ? '' : n.inside && n.nearEnd ? '#a763f0' : n.inside ? '#23d6be' : '#5fe6d6');
+  faviSet(!n ? '' : n.inside && n.nearEnd ? '#14161c' : n.inside ? '#3a46b8' : '#2a3594');
   fired.forEach(f => {
     const tf = f.r.tf.toUpperCase(), box = `box ${fmtPrice(f.r.pLo)} – ${fmtPrice(f.r.pHi)}`;
     if (f.kind === 'enter') toast('long', `${f.t} ${tf} · price ENTERED the box`, `${fmtPrice(f.px)} · ${box}`, f.t);
@@ -4392,7 +4574,7 @@ document.addEventListener('pointermove', ev => {
              `C <span class="${cls}">${fmtPrice(k.c)}</span> <span class="${cls}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</span>`;
   const a = b.adx;
   if (a && a.adx && a.adx[i] != null) {
-    html += ` · <span style="color:#ffd24a">ADX ${a.adx[i].toFixed(1)}</span>` +
+    html += ` · <span style="color:#7d5a00">ADX ${a.adx[i].toFixed(1)}</span>` +
             ` <span class="up">DI+ ${a.di_plus[i].toFixed(1)}</span> <span class="down">DI- ${a.di_minus[i].toFixed(1)}</span>`;
   }
   // Impulse MACD values in the status line (user's style: "Values in status line")
@@ -4710,7 +4892,7 @@ function toggleAssets() {
    RED   = ADX >= 20 AND DI- >= 20 AND md below sb.
    Both at once on one tf (only possible at md == sb) shows neither. */
 const FRAME_TFS = ['15m', '30m', '1h', '4h'];
-const FR_G = '#3ddc97', FR_R = '#f2544f';
+const FR_G = '#16925a', FR_R = '#cf3a35';
 const frameCol = m => m === 'g' ? FR_G : FR_R;
 function frameFor(t) {
   const a = boardData && boardData.assets && boardData.assets.find(x => x.ticker === t);
@@ -4737,7 +4919,7 @@ function frameRowHtml(t) {
    just crossed the last completed box's edge (same rule as the panels).
    Chip in the assets column (own line under the frame chips); toasts +
    beep removed 2026-12-15 by user. Display only. */
-const BX_L = '#4aa8ff', BX_S = '#e08be0';
+const BX_L = '#3a46b8', BX_S = '#14161c';
 const bxSeen = {};
 let bxInit = false;
 function boxRowHtml(t) {
@@ -4780,7 +4962,7 @@ function renderRingBoard() {
     const dots = tfs.map(tf => { const c = b && b.tfs && b.tfs[tf], sh = c && (c.show || c.side);
       return `<i class="${sh ? (c.flip ? 'flip' : sh) + ((c.show_align || c.align) === 'with' ? ' with' : '') : ''}" title="${tf.toUpperCase()}: ${sh ? sh.toUpperCase() + ' gate · ADX ' + c.adx + (c.flip ? ' · exhausted ' + c.side.toUpperCase() : '') : 'no gate'}"></i>`; }).join('');
     return `<div class="rg-row${a.ticker === curTicker ? ' sel' : ''}" data-t="${esc(a.ticker)}" style="${frameRowStyle(a.ticker)}" title="${esc(a.ticker)} · 4h channel ${a.channel || '—'} · click = load the charts">` +
-      `<span class="tb" style="background:${tier ? TIER_COL[tier] : '#2a3448'}">${tier || ''}</span><span class="tk">${esc(a.ticker)}</span>${frameRowHtml(a.ticker)}${boxRowHtml(a.ticker)}` +
+      `<span class="tb" style="background:${tier ? TIER_COL[tier] : '#79797c'}">${tier || ''}</span><span class="tk">${esc(a.ticker)}</span>${frameRowHtml(a.ticker)}${boxRowHtml(a.ticker)}` +
       `<span class="ch ${(ch || 0) >= 0 ? 'up' : 'down'}">${ch == null ? '—' : (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%'}</span><span class="dots">${dots}</span></div>`;
   }).join('') + `</div><div class="leg"><i style="background:${TIER_COL.G};color:#000;font-style:normal;font-weight:800;padding:0 4px;border-radius:6px">G</i> gates with the 4H on 3+ tfs · <i style="background:${TIER_COL.S};color:#000;font-style:normal;font-weight:800;padding:0 4px;border-radius:6px">S</i> 1–2 · <i style="background:${TIER_COL.B};color:#000;font-style:normal;font-weight:800;padding:0 4px;border-radius:6px">B</i> none · squares: teal LONG · red SHORT · gold ⇄ exhausted · outlined = with the 4H · node colour = 4h channel</div>`;
 }
@@ -4817,7 +4999,7 @@ function ringTier(t) {
   const withN = cells.filter(c => (c.show_align || c.align) === 'with').length;
   return withN >= 3 ? 'G' : (withN >= 1 || cells.length >= 2) ? 'S' : 'B';
 }
-const TIER_COL = { G: '#ffd24a', S: '#c9d1e0', B: '#c98a4a' };
+const TIER_COL = { G: '#7d5a00', S: '#232326', B: '#976634' };
 // one tile per board timeframe: side arrow + ADX, "4H" mark when it agrees with the bias
 function ringGateChips(t) {
   const a = boardData && boardData.assets.find(x => x.ticker === t);
@@ -4861,49 +5043,49 @@ function renderRingSvg() {
   const sel = assets.find(x => x.ticker === curTicker);
   const inner = Math.max(10, R - nr - 16);
   let s = `<defs>` +
-    `<radialGradient id="rgBull" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#1b4a44"/><stop offset="1" stop-color="#0e1a1c"/></radialGradient>` +
-    `<radialGradient id="rgBear" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#3c2158"/><stop offset="1" stop-color="#150f20"/></radialGradient>` +
-    `<radialGradient id="rgNone" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#2a3142"/><stop offset="1" stop-color="#12161f"/></radialGradient>` +
-    `<radialGradient id="rgSel" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#3b6cff"/><stop offset="1" stop-color="#15307a"/></radialGradient>` +
-    `<radialGradient id="rgCore" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#141b28"/><stop offset="1" stop-color="#0c2026"/></radialGradient>` +
+    `<radialGradient id="rgBull" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#4d5ad0"/><stop offset="1" stop-color="#2a3594"/></radialGradient>` +
+    `<radialGradient id="rgBear" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#3a3d46"/><stop offset="1" stop-color="#0c0d10"/></radialGradient>` +
+    `<radialGradient id="rgNone" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#a4a6ab"/><stop offset="1" stop-color="#8b8d93"/></radialGradient>` +
+    `<radialGradient id="rgSel" cx="35%" cy="30%" r="80%"><stop offset="0" stop-color="#0a38c1"/><stop offset="1" stop-color="#15307a"/></radialGradient>` +
+    `<radialGradient id="rgCore" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#9f9fa0"/><stop offset="1" stop-color="#969697"/></radialGradient>` +
     `<filter id="rgGlow" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>` +
     `</defs>`;
   // the ring: a faint track + one TIER-coloured arc per asset (its slice of the circle)
-  s += `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="#1b3942" stroke-width="6" opacity=".9"/>`;
+  s += `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="#7b7c7f" stroke-width="6" opacity=".9"/>`;
   const step = 2 * Math.PI / Math.max(1, n), gap = Math.min(0.08, step * 0.18);
   assets.forEach((a, i) => {
     const tier = ringTier(a.ticker);
     const a0 = -Math.PI / 2 + i * step - step / 2 + gap, a1 = a0 + step - 2 * gap;
     const p0 = [cx + R * Math.cos(a0), cy + R * Math.sin(a0)], p1 = [cx + R * Math.cos(a1), cy + R * Math.sin(a1)];
     s += `<path d="M ${p0[0].toFixed(1)} ${p0[1].toFixed(1)} A ${R} ${R} 0 0 1 ${p1[0].toFixed(1)} ${p1[1].toFixed(1)}" fill="none" ` +
-         `stroke="${tier ? TIER_COL[tier] : '#2a3448'}" stroke-width="${a.ticker === curTicker ? 5 : 3}" stroke-linecap="round" opacity="${tier ? (a.ticker === curTicker ? 1 : 0.55) : 0.5}"/>`;
+         `stroke="${tier ? TIER_COL[tier] : '#79797c'}" stroke-width="${a.ticker === curTicker ? 5 : 3}" stroke-linecap="round" opacity="${tier ? (a.ticker === curTicker ? 1 : 0.55) : 0.5}"/>`;
   });
-  s += `<circle cx="${cx}" cy="${cy}" r="${inner}" fill="url(#rgCore)" stroke="#243049"/>` +
-       `<circle cx="${cx}" cy="${cy}" r="${Math.max(4, inner - 6)}" fill="none" stroke="#1b3942" stroke-dasharray="2,5"/>`;
+  s += `<circle cx="${cx}" cy="${cy}" r="${inner}" fill="url(#rgCore)" stroke="#a9abb0"/>` +
+       `<circle cx="${cx}" cy="${cy}" r="${Math.max(4, inner - 6)}" fill="none" stroke="#7b7c7f" stroke-dasharray="2,5"/>`;
   if (sel) {
     const i = assets.indexOf(sel), ang = -Math.PI / 2 + i * step;
     s += `<line class="rg-spoke" x1="${(cx + inner * Math.cos(ang)).toFixed(1)}" y1="${(cy + inner * Math.sin(ang)).toFixed(1)}" x2="${(cx + (R - nr) * Math.cos(ang)).toFixed(1)}" y2="${(cy + (R - nr) * Math.sin(ang)).toFixed(1)}"/>`;
     const ch = sel.change_24h, tier = ringTier(sel.ticker), big = Math.max(13, Math.min(26, inner / 4.2)), small = Math.max(9, Math.min(13, inner / 8.5));
-    const chCol = (ch || 0) >= 0 ? '#23d6be' : '#a763f0';
-    s += `<text x="${cx}" y="${cy - big * 0.55}" text-anchor="middle" font-size="${big}" font-weight="800" fill="#fff" letter-spacing=".5">${esc(sel.ticker)}</text>` +
+    const chCol = (ch || 0) >= 0 ? '#3a46b8' : '#14161c';
+    s += `<text x="${cx}" y="${cy - big * 0.55}" text-anchor="middle" font-size="${big}" font-weight="800" fill="#0b0c0f" letter-spacing=".5">${esc(sel.ticker)}</text>` +
          (inner > 34 ? `<text x="${cx}" y="${cy + small * 0.9}" text-anchor="middle" font-size="${small}" font-weight="800" fill="${chCol}">${fmtPrice(sel.price)}${ch == null ? '' : '  ' + (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%'}</text>` : '') +
-         (inner <= 50 ? '' : `<text x="${cx}" y="${cy + small * 2.3}" text-anchor="middle" font-size="${Math.max(8, small - 2)}" font-weight="700" fill="#8fb0b4" letter-spacing=".8">4H ${sel.channel === 'bull' ? '▲ RISING' : sel.channel === 'bear' ? '▼ FALLING' : '—'}${tier ? '  ·  TIER ' + tier : ''}</text>`);
+         (inner <= 50 ? '' : `<text x="${cx}" y="${cy + small * 2.3}" text-anchor="middle" font-size="${Math.max(8, small - 2)}" font-weight="700" fill="#2c2f36" letter-spacing=".8">4H ${sel.channel === 'bull' ? '▲ RISING' : sel.channel === 'bear' ? '▼ FALLING' : '—'}${tier ? '  ·  TIER ' + tier : ''}</text>`);
     // the gates as a dot row: one square per board timeframe, teal / red / empty
     const a = boardData && boardData.assets.find(x => x.ticker === sel.ticker), tfs = boardData && boardData.tfs || [];
     if (a && tfs.length && inner > 56) {
       const dw = Math.max(6, Math.min(10, inner / 9)), x0 = cx - (tfs.length * (dw + 3) - 3) / 2, yy = cy + small * 3.3;
       tfs.forEach((tf, k) => {
         const c = a.tfs && a.tfs[tf], sh = c && (c.show || c.side);
-        s += `<rect x="${(x0 + k * (dw + 3)).toFixed(1)}" y="${yy.toFixed(1)}" width="${dw}" height="${dw}" rx="2" fill="${sh === 'long' ? '#23d6be' : sh === 'short' ? '#a763f0' : '#1b3942'}" opacity="${sh ? 0.95 : 0.8}"><title>${tf.toUpperCase()}: ${sh ? sh.toUpperCase() + ' gate · ADX ' + c.adx : 'no gate'}</title></rect>`;
+        s += `<rect x="${(x0 + k * (dw + 3)).toFixed(1)}" y="${yy.toFixed(1)}" width="${dw}" height="${dw}" rx="2" fill="${sh === 'long' ? '#3a46b8' : sh === 'short' ? '#14161c' : '#7b7c7f'}" opacity="${sh ? 0.95 : 0.8}"><title>${tf.toUpperCase()}: ${sh ? sh.toUpperCase() + ' gate · ADX ' + c.adx : 'no gate'}</title></rect>`;
       });
     }
   } else {
-    s += `<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="${Math.max(9, Math.min(12, R / 9))}" font-weight="800" fill="#5d7f83" letter-spacing="1.5">${n ? 'PICK AN ASSET' : 'LOADING MARKETS…'}</text>`;
+    s += `<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="${Math.max(9, Math.min(12, R / 9))}" font-weight="800" fill="#383b41" letter-spacing="1.5">${n ? 'PICK AN ASSET' : 'LOADING MARKETS…'}</text>`;
   }
   assets.forEach((a, i) => {
     const ang = -Math.PI / 2 + i * step, cs = Math.cos(ang), sn = Math.sin(ang);
     const x = cx + R * cs, y = cy + R * sn;
-    const col = a.channel === 'bull' ? '#23d6be' : a.channel === 'bear' ? '#a763f0' : '#5d7f83';
+    const col = a.channel === 'bull' ? '#3a46b8' : a.channel === 'bear' ? '#14161c' : '#383b41';
     const isSel = a.ticker === curTicker, tier = ringTier(a.ticker), ch = a.change_24h;
     const pulse = ringPulses[a.ticker] && ringPulses[a.ticker] > now;
     const fill = isSel ? 'url(#rgSel)' : a.channel === 'bull' ? 'url(#rgBull)' : a.channel === 'bear' ? 'url(#rgBear)' : 'url(#rgNone)';
@@ -4913,11 +5095,11 @@ function renderRingSvg() {
     const px = cs * d + (cs > 0.3 ? 0 : cs < -0.3 ? -pw : -pw / 2), py = sn * d + (sn > 0.3 ? 0 : sn < -0.3 ? -ph : -ph / 2);
     s += `<g class="rg-node${isSel ? ' sel' : ''}${pulse ? ' pulse' : ''}" data-t="${esc(a.ticker)}" transform="translate(${x.toFixed(1)},${y.toFixed(1)})"><g class="nd">` +
          `<circle class="halo" r="${nr + 5}"/>` +
-         `<circle class="body" r="${nr}" fill="${fill}" stroke="${isSel ? '#bfe7e1' : col}" stroke-width="${isSel ? 2.5 : 1.8}"/>` +
+         `<circle class="body" r="${nr}" fill="${fill}" stroke="${isSel ? '#22252d' : col}" stroke-width="${isSel ? 2.5 : 1.8}"/>` +
          `<text y="${(fs * 0.36).toFixed(1)}" text-anchor="middle" font-size="${fs}" font-weight="800" fill="#fff" letter-spacing=".3">${esc(a.ticker)}</text>` +
          (txt ? `<rect class="pill" x="${px.toFixed(1)}" y="${py.toFixed(1)}" width="${pw.toFixed(1)}" height="${ph}" rx="${ph / 2}"/>` +
-                `<text x="${(px + pw / 2).toFixed(1)}" y="${(py + ph / 2 + lf * 0.36).toFixed(1)}" text-anchor="middle" font-size="${lf}" font-weight="800" fill="${ch >= 0 ? '#23d6be' : '#a763f0'}">${txt}</text>` : '') +
-         (tier ? `<circle cx="${(nr * 0.72).toFixed(1)}" cy="${(-nr * 0.72).toFixed(1)}" r="${Math.max(6, nr * 0.38)}" fill="${TIER_COL[tier]}" stroke="#0b1d23" stroke-width="1.5"/>` +
+                `<text x="${(px + pw / 2).toFixed(1)}" y="${(py + ph / 2 + lf * 0.36).toFixed(1)}" text-anchor="middle" font-size="${lf}" font-weight="800" fill="${ch >= 0 ? '#3a46b8' : '#14161c'}">${txt}</text>` : '') +
+         (tier ? `<circle cx="${(nr * 0.72).toFixed(1)}" cy="${(-nr * 0.72).toFixed(1)}" r="${Math.max(6, nr * 0.38)}" fill="${TIER_COL[tier]}" stroke="#949494" stroke-width="1.5"/>` +
                  `<text x="${(nr * 0.72).toFixed(1)}" y="${(-nr * 0.72 + Math.max(6, nr * 0.38) * 0.55).toFixed(1)}" text-anchor="middle" font-size="${Math.max(7, nr * 0.44)}" font-weight="800" fill="#000">${tier}</text>` : '') +
          `</g></g>`;
   });
@@ -5133,7 +5315,7 @@ function renderNsBar() {
     return (s === 'G' ? 'GREEN' : s === 'R' ? 'RED' : 'grey') + ` (${pos}, ADX ${c.adx})`;
   };
   el.innerHTML = tfBtns +
-    `<span class="cnt" style="color:#3ddc97">▲ ${nG}</span><span class="cnt" style="color:#f2544f">▼ ${nR}</span>` +
+    `<span class="cnt" style="color:#16925a">▲ ${nG}</span><span class="cnt" style="color:#cf3a35">▼ ${nR}</span>` +
     rows.map(a => {
       const s = st(a, nsTf);
       const tip = `${a.ticker} · ` + NS_TFS.map(tf => `${tf.toUpperCase()} ${word(a, tf)}`).join(' · ') + ' · green = above green NSDT + ADX≥20, red = below red NSDT + ADX≥20 (closed bars; display only) · click = load the charts';
@@ -5279,10 +5461,88 @@ setInterval(loadAssets, 120000);
 </html>"""
 
 
+# DARK THEME (user, 2026-12-22: "add a trading dark theme", then a
+# TradingView mobile screenshot: "apply this theme") -- BLACK ground, teal-
+# green up candles (#26a69a), red down candles (#ef5350), light grey text.
+# It is the DEFAULT since that request; the gray theme stays one click away
+# (the THEME button in the top bar stores the choice in the tv3theme cookie).
+# PAGE above is the GRAY theme and stays the single source: the dark page is
+# derived from it here, colour by colour, so any later edit to PAGE shows up
+# in both. Roles are read off the gray palette:
+#   neutral >= 105  = a surface (page 148, panels lighter, borders darker)
+#                     -> black, the further from the page grey the lighter
+#   neutral <  105  = ink (text, channel lines) -> light grey
+#   #14161c         = "down" (candles, ask side, bearish marks) -> red
+#   blue            = "up" / accent -> teal-green
+#   other hues      = signals, darkened for gray -> lifted back for dark
+_DK_BG = "#000000"
+_DK_MAP = {"#3a46b8": "#26a69a", "#2a3594": "#5fd3c7", "#4a57c9": "#3bbfb1", "#2438ff": "#7df5e6",
+           "#14161c": "#ef5350", "#000000": "#ff918c",
+           "#5a68aa": "#7f93d6", "#7b7d84": "#8a8f9c", "#ffffff": "#0b0b0d", "#1b1400": "#1b1400"}
+_DK_RGBA = {(58, 70, 184): (38, 166, 154), (20, 22, 28): (239, 83, 80), (158, 158, 160): (10, 10, 12),
+            (168, 128, 10): (232, 184, 62), (111, 143, 192): (127, 147, 214)}
+_DK_NODES = {"#4d5ad0": "#2bb5a8", "#2a3594": "#14776d", "#3a3d46": "#e0524f", "#0c0d10": "#8e2a28"}
+
+
+def _dk_hex(m):
+    h = m.group(0).lower()
+    if h in _DK_MAP:
+        return _DK_MAP[h]
+    r, g, b = (int(h[i:i + 2], 16) for i in (1, 3, 5))
+    if max(r, g, b) - min(r, g, b) <= 12:
+        if r >= 105:
+            v = int(abs(r - 148) * 1.3)
+            return "#%02x%02x%02x" % (v, v + 1, v + 4)
+        v = int(225 - r * 1.25)
+        return "#%02x%02x%02x" % (v, min(255, v + 3), min(255, v + 10))
+    import colorsys
+    hh, l, sat = colorsys.rgb_to_hls(r / 255, g / 255, b / 255)
+    if l < 0.42:
+        r, g, b = (int(x * 255) for x in colorsys.hls_to_rgb(hh, 0.62, sat))
+        return "#%02x%02x%02x" % (r, g, b)
+    return h
+
+
+def _dk_rgba(m):
+    c = tuple(int(x) for x in m.group(1, 2, 3))
+    al = m.group(4)
+    if c == (0, 0, 0):
+        c, al = (255, 255, 255), ("%.3f" % (float(al) * 0.7)).rstrip("0")
+    else:
+        c = _DK_RGBA.get(c, c)
+    return "rgba(%d,%d,%d,%s)" % (c + (al,))
+
+
+def _dark_page(page):
+    out = []
+    for line in page.split("\n"):
+        if line.startswith("const DRAW_PAL") or re.search(r'radialGradient id="rg(Bull|Bear|None|Sel)"', line):
+            for a, b in _DK_NODES.items():      # ring nodes: bull = green, bear = red
+                line = line.replace(a, b)
+            out.append(line)
+            continue
+        line = re.sub(r"rgba\((\d+),\s*(\d+),\s*(\d+),\s*([.\d]+)\)", _dk_rgba, line)
+        out.append(re.sub(r"#[0-9a-fA-F]{6}\b", _dk_hex, line))
+    p = "\n".join(out)
+    for a, b in (
+        ("const tint = rising ? '58,70,184' : '20,22,28';", "const tint = rising ? '38,166,154' : '239,83,80';"),
+        ("+m[1] * 0.62 * (1 - t) + 70 * t", "+m[1] * (1 - t) + 139 * t"),
+        ("+m[2] * 0.62 * (1 - t) + 60 * t", "+m[2] * (1 - t) + 149 * t"),
+        ("+m[3] * 0.62 * (1 - t) + 95 * t", "+m[3] * (1 - t) + 167 * t"),
+    ):
+        if a not in p:
+            print("TV3 dark theme: anchor not found:", a)
+        p = p.replace(a, b)
+    return p
+
+
+PAGE_DARK = _dark_page(PAGE)
+
+
 @app.route("/")
 def index():
     # never let the browser show a stale copy of the page after a restart
-    resp = app.make_response(PAGE)
+    resp = app.make_response(PAGE if (request.args.get("theme") or request.cookies.get("tv3theme")) == "gray" else PAGE_DARK)
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
