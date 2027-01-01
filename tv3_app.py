@@ -1648,6 +1648,15 @@ PAGE = r"""<!doctype html>
   #toasts { position: fixed; top: 58px; right: 18px; z-index: 200; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
   .toast { pointer-events: auto; background: #9c9c9d; border: 1px solid rgba(168,128,10,.6); border-left: 4px solid #2a3594; border-radius: 8px;
            padding: 8px 12px; font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.18); min-width: 260px; cursor: pointer; animation: toastin .25s ease; }
+  .toast.chd { border-left-color: #a23be0; border-color: rgba(162,59,224,.7); border-left-width: 5px; }
+  #chsum { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 3px 14px; font-size: 10px; }
+  #chsum:empty { display: none; }
+  #chsum .cs.am { cursor: pointer; } #chsum .sep { width: 1px; height: 14px; background: rgba(0,0,0,.3); margin: 0 6px; }
+  .toast.chd { max-width: 400px; } .toast.chd small { white-space: normal; line-height: 1.45; }
+  #chsum .lbl { font-size: 9px; font-weight: 800; letter-spacing: 1.1px; color: var(--dim); margin-right: 2px; }
+  #chsum .cs { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 6px; font-weight: 800; border: 1px solid rgba(0,0,0,.22); color: var(--dim); }
+  #chsum .cs.hit { color: #a23be0; border-color: rgba(162,59,224,.8); background: rgba(162,59,224,.14); }
+  #chsum .cs i { width: 7px; height: 7px; border-radius: 50%; background: #a23be0; display: inline-block; }
   .toast.long { border-left-color: var(--up); } .toast.short { border-left-color: var(--down); }
   .toast b { font-weight: 800; } .toast small { color: var(--dim); display: block; margin-top: 2px; }
   .toast .tl { display: inline-block; font-size: 9px; font-weight: 900; letter-spacing: 1.2px; padding: 1px 6px; margin-right: 7px;
@@ -2132,6 +2141,7 @@ PAGE = r"""<!doctype html>
 <div id="main">
   <div id="head"></div>
   <div id="nsbar"></div>
+  <div id="chsum"></div>
   <div id="err" hidden></div>
   <div id="ring">
     <div id="news" class="open"></div>
@@ -2604,6 +2614,14 @@ const srMatch = zs => z => {
    swing and the break (bearish = mirror, highest-high candle). The box is
    OB_LEN candles long and is removed once price trades through its far
    edge; the 4 newest live blocks per side are drawn. Display only, never an order. */
+/* The auto-period often picks the SAME stretch of time on neighbouring
+   timeframes (measured 2026-12-27 on TAO: 15m = 370 bars, 30m = 180, 1h =
+   90 -- all ~90 hours), so their channels land on top of each other and a
+   freshly switched-on channel was invisible under the main one (user: "on
+   1 h time frame neither button for channel is working"). Extra channels
+   are therefore DASHED, each timeframe with its own rhythm, so every colour
+   shows through, and their labels sit side by side. */
+const CH_DASH = { '15m': '3,5', '30m': '9,6', '1h': '16,6', '4h': '24,7' };
 const CH_TFS = ['15m', '30m', '1h', '4h'], CH_SEC = { '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400 };
 const OB_PIVOT = 5, OB_KEEP = 4, OB_LOOKBACK = 800, OB_LEN = 60, OB_BULL = '#5563e6', OB_BEAR = '#2c2f36';   // flat blue / gray boxes, as on the user's reference chart
 function hybChLines(tf, c, g) {
@@ -2617,9 +2635,9 @@ function hybChLines(tf, c, g) {
     const at = (p, q, px) => p + (q - p) * (px - xa) / (xb - xa);
     const x0 = Math.max(4, xa), x1 = g.xEnd;
     if (x1 <= x0) return null;
-    return { tf: x, x0, x1, nofit: CH_SEC[x] > CH_SEC[tf], u0: at(ch.upper_start, ch.upper_end, x0), u1: at(ch.upper_start, ch.upper_end, x1),
+    return { tf: x, x0, x1, nofit: CH_SEC[x] > CH_SEC[tf], dash: CH_DASH[x], u0: at(ch.upper_start, ch.upper_end, x0), u1: at(ch.upper_start, ch.upper_end, x1),
              d0: at(ch.lower_start, ch.lower_end, x0), d1: at(ch.lower_start, ch.lower_end, x1) };
-  }).filter(Boolean);
+  }).filter(Boolean).map((L, k) => (L.lx = k * 34 * (g.fs || 1), L));      // labels side by side, never stacked on one spot
 }
 /* ADX ZONES (user, 2026-12-27: "a rectangle area when the adx yellow line
    is just crossing or above the 20 line and if impulse macd green line is
@@ -2686,6 +2704,143 @@ function bigCandleSvg(tf, c, g, y) {
   });
   return out ? `<g pointer-events="none">${out}</g>` : '';
 }
+/* CHANNEL DOTS (user, 2027-01-02: "when the candles is at the bottom or on
+   the top of the channel we have from the adaptive market profile, make a
+   purple dot to know it"). A candle gets a purple dot ABOVE it when its high
+   reaches the channel's upper edge, and BELOW it when its low reaches the
+   lower edge -- "reaches" = within CH_DOT_TOL of the channel's width of the
+   edge, or beyond it. Checked against every channel the panel is showing
+   (its own and the extra CH buttons), from where that channel starts.
+   Display only. */
+const CH_DOT = '#a23be0', CH_DOT_TOL = 0.03;
+function chDotSvg(mp, chLines, c, g, y, fs) {
+  const eds = [];
+  if (mp && mp.channel && mp.newest_index > mp.oldest_index) {
+    const ch = mp.channel, oi = mp.oldest_index, ni = mp.newest_index;
+    eds.push(i => { if (i < oi) return null; const k = (i - oi) / (ni - oi);
+      return [ch.upper_start + (ch.upper_end - ch.upper_start) * k, ch.lower_start + (ch.lower_end - ch.lower_start) * k]; });
+  }
+  (chLines || []).forEach(L => { if (!(L.x1 > L.x0)) return;
+    eds.push(i => { const px = g.x(i); if (px < L.x0) return null; const k = (px - L.x0) / (L.x1 - L.x0);
+      return [L.u0 + (L.u1 - L.u0) * k, L.d0 + (L.d1 - L.d0) * k]; }); });
+  if (!eds.length) return '';
+  const r = Math.max(2.4, Math.min(g.barW * 0.5, 4.6 * (fs || 1)));
+  let out = '';
+  for (let i = g.first; i <= g.last && i < c.length; i++) {
+    let top = false, bot = false;
+    for (const e of eds) {
+      const v = e(i); if (!v || !(v[0] > v[1])) continue;
+      const tol = (v[0] - v[1]) * CH_DOT_TOL;
+      if (c[i].h >= v[0] - tol) top = true;
+      if (c[i].l <= v[1] + tol) bot = true;
+    }
+    const dot = yy => `<circle cx="${g.x(i).toFixed(1)}" cy="${yy.toFixed(1)}" r="${r.toFixed(1)}" fill="${CH_DOT}" stroke="#ffffff" stroke-width=".8"/>`;
+    if (top) out += dot(y(c[i].h) - r - 3);
+    if (bot) out += dot(y(c[i].l) + r + 3);
+  }
+  return out ? `<g class="chdot" pointer-events="none">${out}</g>` : '';
+}
+/* CHANNEL SUMMARY + POP-UP (user, 2027-01-02: "make it summarized, to have
+   and pop up message"). For the selected asset, every timeframe's NEWEST
+   candle is checked against that timeframe's channel with the same rule as
+   the purple dots: TOP / BOTTOM / inside (with the close's position in the
+   channel, 0% = bottom edge, 100% = top). Shown as the CHANNEL row under
+   the NSDT bar. One pop-up per refresh when a timeframe NEWLY reaches an
+   edge (or, on first load of an asset, is already at one); it lists every
+   timeframe at an edge right now. Display only. */
+const chSumPrev = {};
+function chSumState(x) {
+  const b = cascadePayload && cascadePayload.timeframes && cascadePayload.timeframes[x], mp = b && b.market_profile, ch = mp && mp.channel;
+  const c = b && b.candles, n = c ? c.length : 0;
+  if (!ch || !n || !(mp.newest_index > mp.oldest_index)) return null;
+  const k = (n - 1 - mp.oldest_index) / (mp.newest_index - mp.oldest_index);
+  const u = ch.upper_start + (ch.upper_end - ch.upper_start) * k, d = ch.lower_start + (ch.lower_end - ch.lower_start) * k;
+  if (!(u > d)) return null;
+  const q = c[n - 1];
+  let top = false, bot = false;
+  [n - 1, n - 2].forEach(i => { if (i < 0) return; const kk = (i - mp.oldest_index) / (mp.newest_index - mp.oldest_index);
+    const uu = ch.upper_start + (ch.upper_end - ch.upper_start) * kk, dd = ch.lower_start + (ch.lower_end - ch.lower_start) * kk, tol = (uu - dd) * CH_DOT_TOL;
+    if (uu > dd) { if (c[i].h >= uu - tol) top = true; if (c[i].l <= dd + tol) bot = true; } });
+  return { s: top && bot ? 'B' : top ? 'T' : bot ? 'D' : '', pos: Math.round((q.c - d) / (u - d) * 100), px: q.c };
+}
+function chSummary() {
+  const el = document.getElementById('chsum');
+  if (!el) return;
+  if (!cascadePayload || !curTicker) { el.innerHTML = ''; return; }
+  const W = { T: '▲ TOP', D: '▼ BOTTOM', B: '▲▼ TOP + BOTTOM' }, rows = CH_TFS.map(x => ({ x, r: chSumState(x) })).filter(o => o.r);
+  el.innerHTML = `<span class="lbl">CHANNEL · ${esc(curTicker)}</span>` + rows.map(({ x, r }) =>
+    `<span class="cs${r.s ? ' hit' : ''}" title="${x.toUpperCase()} channel: the newest candle ${r.s ? 'is at the ' + W[r.s].replace(/^\S+ /, '') + ' edge' : 'is inside'}; the price sits at ${r.pos}% of the channel (0% = bottom edge, 100% = top)">` +
+    `${r.s ? '<i></i>' : ''}${x.toUpperCase()} ${r.s ? W[r.s] : 'inside'} · ${r.pos}%</span>`).join('');
+  // ALL MARKETS (board data): every asset with a timeframe at an edge
+  const chA = chAssets();
+  if (chA.length) {
+    const am = chA.map(a => ({ a, o: chBoardSt(a) })).filter(q => Object.keys(q.o).length);
+    el.innerHTML += `<span class="sep"></span><span class="lbl">ALL ${chA.length} MARKETS AT AN EDGE</span>` +
+      (am.length ? am.map(q => `<span class="cs hit am" data-cht="${esc(q.a.ticker)}" onclick="selectAsset(this.dataset.cht)" title="${esc(q.a.ticker)}: newest candle at a channel edge on ${esc(chBoardTxt(q.o))} (▲ = top, ▼ = bottom) · click = load the charts"><i></i>${esc(q.a.ticker)} ${esc(chBoardTxt(q.o))}</span>`).join('')
+                 : `<span class="cs">none</span>`);
+  }
+}
+/* ALL TEN MARKETS + SOUND (user, 2027-01-02: "make it for all ten markets
+   and add sound"). The board cell carries cht ("T" / "D" / "TD" / "") per
+   timeframe for every asset (server _board_cell, the newest bar against that
+   timeframe's own channel). First board of the session: ONE pop-up listing
+   every market at an edge. Afterwards: one pop-up per asset whenever one of
+   its timeframes NEWLY reaches an edge. A two-note sound with each batch
+   (the browser only plays it after the first click on the page). */
+let chEdges = null, chEdgesTimer = null;
+const chAssets = () => chEdges && chEdges.assets ? Object.keys(chEdges.assets).map(t => ({ ticker: t, tfs: chEdges.assets[t] || {} })) : [];
+async function loadChEdges() {
+  clearTimeout(chEdgesTimer);
+  let wait = 30000;
+  try {
+    const d = await getJson('/api/chedges');
+    if (d && d.assets && Object.keys(d.assets).length && (!chEdges || d.generated_at !== chEdges.generated_at)) { chEdges = d; chSummary(); scanChPops(); }
+    if (!d || d.pending) wait = 8000;                 // the server is still building this 5-minute snapshot
+  } catch (e) {}
+  chEdgesTimer = setTimeout(loadChEdges, wait);
+}
+setTimeout(loadChEdges, 1500);
+const chBoardSt = a => { const o = {}; CH_TFS.forEach(x => { const c = a.tfs && a.tfs[x]; if (c && c.cht) o[x] = c.cht; }); return o; };
+const chBoardTxt = o => CH_TFS.filter(x => o[x]).map(x => x.toUpperCase() + (o[x].includes('T') ? '▲' : '') + (o[x].includes('D') ? '▼' : '')).join(' ');
+function chBeep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    [[660, 0], [990, 0.17]].forEach(([f, at]) => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine'; o.frequency.value = f; g.gain.value = 0.09;
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(audioCtx.currentTime + at); o.stop(audioCtx.currentTime + at + 0.15);
+    });
+  } catch (e) {}
+}
+let chPopInit = false;
+function scanChPops() {
+  const list = chAssets();
+  if (!list.length) return;
+  const fresh = [], all = [];
+  for (const a of list) {
+    const cur = chBoardSt(a), prev = chSumPrev[a.ticker];
+    chSumPrev[a.ticker] = cur;
+    if (Object.keys(cur).length) all.push(a);
+    if (prev && CH_TFS.some(x => cur[x] && cur[x] !== prev[x])) fresh.push(a);
+  }
+  if (!chPopInit) {
+    chPopInit = true;
+    if (all.length) {
+      toast('chd', `Channel edges · ${all.length} of ${list.length} markets`,
+        all.map(a => `${a.ticker} ${chBoardTxt(chBoardSt(a))}`).join(' · ') + ' (▲ top, ▼ bottom)', all[0].ticker);
+      chBeep();
+    }
+    return;
+  }
+  fresh.forEach(a => {
+    const o = chBoardSt(a), on = k => CH_TFS.filter(x => o[x] && o[x].includes(k)).map(x => x.toUpperCase()).join(', ');
+    const bt = on('D'), tp = on('T'), c0 = CH_TFS.map(x => a.tfs[x]).find(c => c && c.chpx != null);
+    toast('chd', `${a.ticker} · channel ${[bt && 'BOTTOM on ' + bt, tp && 'TOP on ' + tp].filter(Boolean).join(' · ')}`,
+      (c0 ? `price ${fmtPrice(c0.chpx)} · ` : '') + CH_TFS.filter(x => a.tfs[x] && a.tfs[x].chp != null).map(x => `${x.toUpperCase()} ${a.tfs[x].chp}%`).join(' · ') + ' of the channel', a.ticker);
+  });
+  if (fresh.length) chBeep();
+}
 const obCache = {};
 function obZones(tf, c) {
   const n = c.length - 1;                       // closed bars only: the forming bar never makes or breaks a block
@@ -2734,7 +2889,7 @@ function obSvg(tf, c, g, y, fs) {
 const hyb = {};
 try { Object.assign(hyb, JSON.parse(localStorage.getItem('tv3Hyb') || '{}')); } catch (e) {}
 const hybSt = tf => { const st = hyb[tf] || (hyb[tf] = { lo: false });
-  if (st.srHi == null) st.srHi = true; if (st.srLo == null) st.srLo = true; if (st.prsi == null) st.prsi = true; if (st.box == null) st.box = true; if (st.ob == null) st.ob = true; if (st.zone == null) st.zone = true;
+  if (st.srHi == null) st.srHi = true; if (st.srLo == null) st.srLo = true; if (st.prsi == null) st.prsi = true; if (st.box == null) st.box = true; if (st.ob == null) st.ob = true; if (st.zone == null) st.zone = true; if (st.dot == null) st.dot = true;
   if (!st.ch) { st.ch = {}; st.ch[tf] = true; if (st.lo && HYB[tf] && CH_TFS.includes(HYB[tf].loKey)) st.ch[HYB[tf].loKey] = true; }
   return st; };
 const hybLabel = tf => HYB[tf] ? `${HYB[tf].hi} INDICATORS · ${HYB[tf].lo} CANDLES` : tf.toUpperCase();
@@ -2753,6 +2908,7 @@ const hybBtns = tf => { if (!HYB[tf]) return ''; const h = HYB[tf], st = hybSt(t
     btn('box', BOX_COL, `BOX`, `${h.hi} range boxes: the last ${BOX_KEEP} ${h.hi} high-low ranges over these ${h.lo} candles (the forming one dashed); a closed ${h.lo} bar crossing the last COMPLETED box's edge draws breakout entry / SL -${BOX_SL}% / TP +${BOX_TP}% lines. Display only, never an order`) +
     btn('ob', OB_BULL, `OB`, `order blocks, found automatically on these ${h.lo} candles: blue = bullish (demand), dark = bearish (supply). The candle a structure break started from; the box is ${OB_LEN} candles long and disappears once price trades through it. Display only, never an order`) +
     btn('zone', ZONE_G, `ADX ZONE`, `rectangles over the stretches where the ${h.hi} ADX (yellow) is at or above ${ADX_LEVEL_JS}: light green = the Impulse MACD line is green and above its yellow signal (and the red DI- line is not above the ADX line), light red = it is red and below the signal (and the green DI+ line is not above the ADX line). Display only`) +
+    btn('dot', CH_DOT, `CH DOTS`, `purple dot on every candle that reaches a channel edge: above the candle = its high is at the top of the channel, below = its low is at the bottom (within ${CH_DOT_TOL * 100}% of the channel's width, or beyond). Checked against every channel shown on this chart. Display only`) +
     (BIG_CANDLES[tf] ? btn('big', '#58585b', `${BIG_CANDLES[tf].lbl} CANDLES`, `show ${BIG_CANDLES[tf].lbl} candles instead of the ${h.lo} candles (click again to go back)`) : '') + `</span>`; };
 function hybChSvg(mp, g, y, fs, col, lbl) {
   const ch = mp && mp.channel; if (!ch) return '';
@@ -2990,8 +3146,8 @@ function l1ChLines(tf, c, g) {
 function l1ChSvg(lines, y, fs, sc) {
   return lines.map(L => {
     const col = LINK_COL[L.tf], f = v => ldf(y(v)), xa = L.x0.toFixed(1), xb = L.x1.toFixed(1), T = L.tf.toUpperCase();
-    const ln = (a, b) => `<line x1="${xa}" y1="${f(a)}" x2="${xb}" y2="${f(b)}" stroke="${col}" stroke-width="2.2"/>`;
-    const tx = (txt, yy) => `<text x="${(L.x1 - 5).toFixed(1)}" y="${ldf(yy)}" text-anchor="end" font-size="${(9 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#949494" stroke-width="3" paint-order="stroke">${txt}</text>`;
+    const ln = (a, b) => `<line x1="${xa}" y1="${f(a)}" x2="${xb}" y2="${f(b)}" stroke="${col}" stroke-width="${L.dash ? 2.8 : 2.2}"${L.dash ? ` stroke-dasharray="${L.dash}"` : ''}/>`;
+    const tx = (txt, yy) => `<text x="${(L.x1 - 5 - (L.lx || 0)).toFixed(1)}" y="${ldf(yy)}" text-anchor="end" font-size="${(9 * fs).toFixed(1)}" font-weight="800" fill="${col}" stroke="#949494" stroke-width="3" paint-order="stroke">${txt}</text>`;
     const top = sc ? sc.padT : -Infinity, bot = sc ? sc.PH - sc.padB : Infinity, yu = y(L.u1), yd = y(L.d1);
     const tu = yu < top ? tx(T + ' R ▴', top + 10 * fs) : tx(T, yu - 5);
     const td = yd > bot ? tx(T + ' S ▾', bot - 4) : tx(T, yd + 10 * fs);
@@ -3048,6 +3204,7 @@ async function loadCascade() {
         cascadePayload = d; cascadeAt = Date.now();
         lastRefreshAt = cascadeAt;               // the top-bar timer now
         renderCascade(); renderHead();           // tracks the 5-min cycle
+        try { chSummary(); } catch (e) { console.error(e); }
       }
     } catch (e) {}
   }
@@ -3278,6 +3435,7 @@ function cascPanelSvg(tf, b, W) {
   else svg += candlesSvg(c, g, y, Math.max(1, barW * (barW >= 6 ? 0.78 : barW >= 3 ? 0.7 : 0.6)), null, barW >= 6 ? (big ? 2 : 1.5) : 1, `lamp-${tf}`);
   svg += nsdtLineSvg(b.nsdt, g, y, n, big ? 3.2 : 2.4);
   if (b.prsi && (!HYB[tf] || hybSt(tf).prsi)) svg += prsiSvg(b.prsi, c, g, y, fs, big);
+  if (!HYB[tf] || hybSt(tf).dot) svg += chDotSvg(mp, chLines, c, g, y, fs);
   if (HYB[tf]) svg += bookSvg(padT, fs);          // Revolut X order-book pressure (2026-12-12)
   // forming candle + countdown (the strip's whole point: watch each
   // timeframe's new candle being built from the smaller ones left of it)
@@ -5767,6 +5925,96 @@ def _get_payload_hybrid(ticker):
 
 
 _get_payload = _get_payload_hybrid
+
+# CHANNEL EDGES OF ALL ASSETS (user 2027-01-02: the purple-dot summary +
+# pop-up "for all ten markets"). Read from the SAME payload the chart panels
+# draw (_get_payload: each timeframe's channel laid over its lower-tf
+# candles), so the row always agrees with the charts -- the board's own
+# channels are fitted on other windows (measured on ETH that day: board 4H
+# edges 1535-1709, panel 4H edges 986-1607) and must not be used for this.
+# Rule = the page's dots: a candle reaches an edge when its high / low is
+# within CH_EDGE_TOL of the channel's width of it, or beyond. Checked on the
+# forming candle AND the last closed one (right after a 5-minute boundary
+# the forming candle is only seconds old). ~3.5 s per asset, so it is built
+# once per 5-minute bucket in a background thread; the route serves the
+# previous snapshot meanwhile.
+CH_EDGE_TOL = 0.03
+_ched_lock = threading.Lock()
+_ched = {"bucket": None, "busy": False, "data": None}
+
+
+def _ched_asset(ticker):
+    out = {}
+    try:
+        data = _get_payload(ticker) or {}
+    except Exception:
+        return out
+    for tf in ("15m", "30m", "1h", "4h"):
+        try:
+            b = (data.get("timeframes") or {}).get(tf) or {}
+            mp, cs = b.get("market_profile"), b.get("candles") or []
+            if not mp or not mp.get("channel") or len(cs) < 3:
+                continue
+            oi, ni, ch = mp["oldest_index"], mp["newest_index"], mp["channel"]
+            if not ni > oi:
+                continue
+
+            def edges(i):
+                k = (i - oi) / (ni - oi)
+                return (ch["upper_start"] + (ch["upper_end"] - ch["upper_start"]) * k,
+                        ch["lower_start"] + (ch["lower_end"] - ch["lower_start"]) * k)
+            top = bot = False
+            for i in (len(cs) - 1, len(cs) - 2):
+                u, d = edges(i)
+                if u <= d:
+                    continue
+                tol = (u - d) * CH_EDGE_TOL
+                top = top or cs[i]["h"] >= u - tol
+                bot = bot or cs[i]["l"] <= d + tol
+            u, d = edges(len(cs) - 1)
+            if u <= d:
+                continue
+            px = cs[-1]["c"]
+            out[tf] = {"cht": ("T" if top else "") + ("D" if bot else ""),
+                       "chp": round((px - d) / (u - d) * 100), "chpx": px}
+        except Exception:
+            continue
+    return out
+
+
+def _ched_build(bucket):
+    try:
+        wait = bucket * 300 + 8 - time.time()       # let the venue publish the new bar first
+        if wait > 0:
+            time.sleep(wait)
+        board = _board_get() or {}
+        tickers = [a["ticker"] for a in board.get("assets", [])]
+        if tickers:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                rows = list(pool.map(_ched_asset, tickers))
+            with _ched_lock:
+                _ched["data"] = {"generated_at": time.time(), "assets": dict(zip(tickers, rows))}
+                _ched["bucket"] = bucket
+    except Exception as exc:
+        print(f"[tv3] channel edges failed: {exc!r}")
+    finally:
+        with _ched_lock:
+            _ched["busy"] = False
+
+
+@app.route("/api/chedges")
+def api_chedges():
+    bucket = int(time.time() // 300)
+    with _ched_lock:
+        start = _ched["bucket"] != bucket and not _ched["busy"]
+        if start:
+            _ched["busy"] = True
+        data, pending = _ched["data"], _ched["bucket"] != bucket
+    if start:
+        threading.Thread(target=_ched_build, args=(bucket,), daemon=True).start()
+    out = dict(data or {"assets": {}})
+    out["pending"] = pending
+    return jsonify(out)
 
 _orig_slim_block = _slim_block
 
